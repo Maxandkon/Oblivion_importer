@@ -15,10 +15,14 @@ r"""
     Normal     = '<base>_n.dds' (або явний слот нормалей)
     Specular   = альфа-канал карти нормалей (маска дзеркальності Oblivion —
                  це НЕ metalness, металу в Oblivion немає)
-    Emission   = текстура світіння x колір emissive; текстура світіння — слот
-                 glow або, як у рушії, '<base>_g.dds'. Без неї ненульовий
-                 emissive підсвічує саму базову текстуру (привиди, вогники):
+    Emission   = базова текстура x текстура світіння (маска) x колір emissive;
+                 текстура світіння — слот glow або, як у рушії, '<base>_g.dds'.
+                 Без неї ненульовий emissive підсвічує саму базову текстуру
+                 (привиди, вогники):
                  Emission = Base Color x emissive.
+
+Покадрові текстури (NiFlipController, напр. вогонь атронаха flame01..16)
+стають послідовністю зображень Blender: один кадр текстури на кадр сцени.
 
 Пошук текстур: шляхи NIF відносні до теки Data гри
 ("textures\weapons\jyggylag\Longsword.dds"). Шукаємо по черзі:
@@ -190,6 +194,93 @@ def _slot_path(tex_prop, slot: str) -> str:
     return _decode(src.file_name)
 
 
+# Покадрові текстури (NiFlipController: вогонь атронаха, ефекти)
+
+FLIP_SLOTS = {0: "base", 4: "glow"}   # TexType: 0 base, 4 glow
+
+
+def _flip_controller(tex_prop, slot: str):
+    """NiFlipController цієї властивості для слоту 'base' / 'glow' (або None)."""
+    c = getattr(tex_prop, "controller", None) if tex_prop is not None else None
+    while c is not None:
+        if c.__class__.__name__ == "NiFlipController" and FLIP_SLOTS.get(int(c.texture_slot)) == slot:
+            return c
+        c = getattr(c, "next_controller", None)
+    return None
+
+
+def _split_number(path: str):
+    """'.../flame07_g.dds' -> ('.../flame', '07', '_g.dds'): останнє число в назві,
+    як його шукає Blender для послідовностей зображень."""
+    import re
+    d, name = os.path.split(path)
+    m = None
+    for m in re.finditer(r"\d+", name):
+        pass
+    if m is None:
+        return None
+    return os.path.join(d, name[:m.start()]), m.group(), name[m.end():]
+
+
+def _numbered_run(paths):
+    """Перший номер, якщо файли — це послідовність head+NN+tail з номерами
+    підряд (саме так Blender читає послідовність), інакше None."""
+    parts = [_split_number(p) for p in paths]
+    if not parts or any(p is None for p in parts):
+        return None
+    head, digits, tail = parts[0]
+    first = int(digits)
+    for k, (h, dg, t) in enumerate(parts):
+        if h != head or t != tail or len(dg) != len(digits) or int(dg) != first + k:
+            return None
+    return first
+
+
+def flip_frames(tex_prop, slot, nif_filepath, data_folder):
+    """Кадри NiFlipController: {'paths', 'first', 'period', 'freq'} або None."""
+    ctrl = _flip_controller(tex_prop, slot)
+    if ctrl is None:
+        return None
+    paths = []
+    for src in ctrl.sources:
+        rel = _decode(src.file_name) if src is not None and getattr(src, "use_external", True) else ""
+        p = find_texture(rel, nif_filepath, data_folder) if rel else None
+        if p is None:
+            return None
+        paths.append(p)
+    if len(paths) < 2:
+        return None
+    period = float(ctrl.stop_time) - float(ctrl.start_time)
+    if period <= 0:
+        period = len(paths) / 30.0
+    return {"paths": paths, "first": _numbered_run(paths), "period": period,
+            "freq": float(ctrl.frequency) or 1.0}
+
+
+def _make_sequence(node, first_path, first_num, count):
+    """Перетворює вузол зображення на послідовність кадрів: один кадр
+    текстури на кадр сцени, по колу (Frames = кількість кадрів)."""
+    img = bpy.data.images.load(first_path, check_existing=False)
+    img.source = "SEQUENCE"
+    img.name = os.path.basename(first_path) + " [flip]"
+    node.image = img
+    iu = node.image_user
+    iu.frame_start = 1
+    iu.frame_duration = count
+    iu.frame_offset = first_num - 1
+    iu.use_cyclic = True
+    iu.use_auto_refresh = True
+    node["oblivion_flip_frames"] = count
+
+
+def _flip_node(g, node, frames, warn_list):
+    """Анімує вузол, якщо кадри пронумеровані підряд; інакше лишає перший кадр."""
+    if frames["first"] is None:
+        warn_list.append(f"flip textures not numbered in order, using first frame: {frames['paths'][0]}")
+        return
+    _make_sequence(node, frames["paths"][0], frames["first"], len(frames["paths"]))
+
+
 def _is_black(c) -> bool:
     return (c.r + c.g + c.b) <= 0.001
 
@@ -356,10 +447,14 @@ def build_material_for_shape(
     g.link(bsdf.outputs["BSDF"], out.inputs["Surface"])
 
     missing = []
+    missing_notes = []
 
     # пошук текстур
     base_rel = _slot_path(tex_prop, "base") if tex_prop else ""
     base_abs = find_texture(base_rel, nif_filepath, data_folder) if base_rel else None
+    base_flip = flip_frames(tex_prop, "base", nif_filepath, data_folder) if tex_prop else None
+    if base_flip and not base_abs:
+        base_abs = base_flip["paths"][0]
     if base_rel and not base_abs:
         missing.append(base_rel)
 
@@ -378,15 +473,26 @@ def build_material_for_shape(
             glow_abs = find_texture(grel, nif_filepath, data_folder)
             if glow_abs is None:
                 missing.append(grel)
+    glow_flip = flip_frames(tex_prop, "glow", nif_filepath, data_folder) if tex_prop else None
+    if glow_flip and glow_abs is None:
+        glow_abs = glow_flip["paths"][0]
     if glow_abs is None and base_abs:
         glow_abs = find_sibling(base_abs, "_g")
+        # покадрова база: '<кадр>_g.dds' для кожного кадру — теж послідовність
+        if glow_abs and base_flip and not glow_flip:
+            gp = [find_sibling(p, "_g") for p in base_flip["paths"]]
+            if all(gp):
+                glow_flip = dict(base_flip, paths=gp, first=_numbered_run(gp))
 
     # ланцюжок базового кольору
     color_out = None   # вихід з кольором освітленої поверхні
     alpha_out = None   # вихід з альфою (None = стала)
     if base_abs:
         n_base = g.node("ShaderNodeTexImage", -700, 250, image=_load_image(base_abs), label="Base")
+        if base_flip:
+            _flip_node(g, n_base, base_flip, missing_notes)
         color_out, alpha_out = n_base.outputs["Color"], n_base.outputs["Alpha"]
+    base_color_out = color_out   # колір текстури (без кольорів вершин / diffuse)
 
     # Кольори вершин: режим 2 = ambient+diffuse (тонує поверхню),
     # режим 1 = emissive. Без властивості — типово amb/diff, як у Gamebryo.
@@ -435,7 +541,13 @@ def build_material_for_shape(
     emission_src = None
     if glow_abs:
         n_glow = g.node("ShaderNodeTexImage", -700, -650, image=_load_image(glow_abs), label="Glow (_g)")
+        if glow_flip:
+            _flip_node(g, n_glow, glow_flip, missing_notes)
         emission_src = n_glow.outputs["Color"]
+        # Карта світіння Oblivion — маска: світиться колір самої текстури
+        # (Emission = база x _g x emissive), а не сіра _g.
+        if base_color_out is not None:
+            emission_src = g.mix_multiply(base_color_out, emission_src, -350, -500)
         if emis is not None and not _is_black(emis) and not _is_white(emis):
             emission_src = g.mix_multiply(emission_src, (emis.r, emis.g, emis.b, 1.0), -350, -650)
     elif emis is not None and not _is_black(emis):
@@ -482,6 +594,8 @@ def build_material_for_shape(
     # Запам'ятовуємо знайдене, зручно для налагодження матеріалу
     mat["nif_base"] = base_rel
     mat["nif_resolved"] = {"base": base_abs or "", "normal": normal_abs or "", "glow": glow_abs or ""}
+    for note in missing_notes:
+        logger.warning("%s (NIF: %s)", note, nif_filepath)
     if missing:
         mat["nif_missing_texture"] = ", ".join(missing)
         for m in missing:

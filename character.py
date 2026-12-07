@@ -9,7 +9,8 @@ r"""
                рівень. Вдягається по черзі (спершу броня), поки слоти вільні;
                зайнятий слот ховає частину тіла. Гра вибирає одяг під час гри,
                тож це найближчий *стартовий* варіант. Шолом/каптур зі слотом
-               'hair' ховає волосся у вимкнену колекцію 'Hair_<ім'я>'.
+               'hair' ховає волосся у вимкнену колекцію 'Extras_<ім'я>', а закритий
+               шолом (слот 'head') — усю голову туди ж.
     зброя      перша WEAP з інвентаря: у піхвах (SideWeapon / BackWeapon)
                або в руці (Weapon). Щити — ARMO з тегом 'Prn Bip01 L ForearmTwist'.
     тон шкіри  .egt тіла з тими ж значеннями FaceGen, що й обличчя;
@@ -390,10 +391,12 @@ def build_character(face, data, db, race=None, name="Character", items=None,
     res = npc.build(hface, data, arm, race=race, name=f"{name}_head", warnings=warnings)
     ctrl = res["controller"]
     created += res["objects"]
-    # шоломи й каптури (слот 'hair') ховають волосся і вуха
+    # шоломи й каптури (слот 'hair') ховають волосся і вуха;
+    # закриті шоломи (слот 'head', напр. даедричний) — усю голову
     hidden_hair = [o for o in res["objects"]
-                   if "hair" in used and o.type == "MESH"
-                   and o.get("oblivion_face_part") in ("extra", "ears")]
+                   if o.type == "MESH"
+                   and ("head" in used
+                        or ("hair" in used and o.get("oblivion_face_part") in ("extra", "ears")))]
 
     # зброя (+ сагайдак)
     weapon, wobjs = _import_weapon(data, arm, db, items, weapons if with_outfit else "NONE", warnings,
@@ -423,10 +426,10 @@ def build_character(face, data, db, race=None, name="Character", items=None,
 
     _move_to([o for o in created if o.name in bpy.data.objects], col)
 
-    # Волосся під шоломом лишається у вимкненій колекції 'Hair_<ім'я>',
+    # Сховане шоломом (волосся, вуха, закрита голова) лишається у вимкненій колекції 'Extras_<ім'я>',
     # щоб його можна було ввімкнути, переодягнувши персонажа.
     if hidden_hair:
-        hcol = bpy.data.collections.new(f"Hair_{name}")
+        hcol = bpy.data.collections.new(f"Extras_{name}")
         col.children.link(hcol)
         _move_to(hidden_hair, hcol)
         lc = _layer_collection(bpy.context.view_layer.layer_collection, hcol)
