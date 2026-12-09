@@ -5,7 +5,7 @@ Oblivion NIF Tools — аддон Blender для імпорту файлів TES
 bl_info = {
     "name": "Oblivion NIF Tools",
     "author": "Maxandkon",
-    "version": (1, 0, 13),
+    "version": (1, 0, 15),
     "blender": (4, 0, 0),
     "location": "File > Import > Oblivion NIF / KF · View3D > Sidebar > Oblivion",
     "description": "Import TES IV: Oblivion meshes, animations, characters, creatures and locations (test release)",

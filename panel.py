@@ -103,8 +103,9 @@ class OBLIVION_OT_face_reset(bpy.types.Operator):
         ctrl = get_face(context)
         if ctrl is None:
             return {"CANCELLED"}
+        # довжина волосся й службові значення (fg_age тощо) — не вирази, їх не чіпаємо
         for k in list(ctrl.keys()):
-            if isinstance(ctrl[k], float):
+            if isinstance(ctrl[k], float) and k != "HairMorph" and not k.startswith(("fg_", "oblivion_", "nif_")):
                 ctrl[k] = 0.0
         ctrl.update_tag()
         context.view_layer.update()
@@ -185,8 +186,17 @@ class VIEW3D_PT_oblivion(bpy.types.Panel):
             box.operator("oblivion.face_reset", text="Reset Expressions")
             if ctrl.oblivion_facegen.enabled:
                 box.label(text="FaceGen sliders: Properties > Object Data", icon="INFO")
-            known = set()
+            from .head import hair_keys
+            known = {"HairMorph"}
             for title, names in EXPRESSION_GROUPS:
+                if names == ("HairMorph",):
+                    # довжина волосся: сам ключ форми зачіски (без драйвера)
+                    hk = hair_keys(ctrl)
+                    if hk:
+                        c = box.column(align=True)
+                        c.label(text=title)
+                        c.prop(hk[0], "value", text="Hair length", slider=True)
+                    continue
                 present = [n for n in names if n in ctrl]
                 if not present:
                     continue
@@ -194,9 +204,11 @@ class VIEW3D_PT_oblivion(bpy.types.Panel):
                 c.label(text=title)
                 grid = c.grid_flow(columns=2, align=True)
                 for n in present:
-                    grid.prop(ctrl, f'["{n}"]', text="Hair length" if n == "HairMorph" else n, slider=True)
+                    grid.prop(ctrl, f'["{n}"]', text=n, slider=True)
                 known.update(present)
-            other = [k for k in ctrl.keys() if isinstance(ctrl[k], float) and k not in known]
+            # службові значення (fg_age тощо) — не вирази, їх не показуємо
+            other = [k for k in ctrl.keys() if isinstance(ctrl[k], float) and k not in known
+                     and not k.startswith(("fg_", "oblivion_", "nif_"))]
             if other:
                 c = box.column(align=True)
                 c.label(text="Other")

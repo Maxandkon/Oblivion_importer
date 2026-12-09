@@ -23,6 +23,8 @@ import logging
 import bpy
 
 from .materials import game_alpha
+import math
+
 import numpy as np
 from bpy.props import (FloatProperty, BoolProperty, CollectionProperty,
                        PointerProperty, StringProperty)
@@ -101,8 +103,8 @@ def face_age(owner):
 
 
 def auto_detail(owner):
-    """Вибирає нормаль віку (headhuman{m|f}{NN}_n), найближчу до віку обличчя,
-    як гра: вік за формою з si.ctl, стать — персонажа."""
+    """Вибирає вікову маску й нормаль (headhuman{m|f}{NN}) так, як гра:
+    вік за формою з si.ctl, округлений униз, і найближча молодша наявна маска."""
     variants = detail_variants(owner)
     if not variants:
         return None
@@ -112,9 +114,21 @@ def auto_detail(owner):
         return None
     owner["fg_age"] = round(age, 1)
     sex = "f" if owner.get("oblivion_female") else "m"
-    pool = [t for t, _p in variants if t[0] == sex] or [t for t, _p in variants]
-    tag = min(pool, key=lambda t: abs(int(t[1:]) - age))
-    owner.oblivion_facegen.detail_set = tag
+    have = {t for t, _p in variants}
+    # Як Oblivion.exe (0x551a00): вік = floor(вік FaceGen); спершу точний файл
+    # headhuman{M|F}{вік}.dds, інакше вік до десятків униз і далі -10, доки не знайдеться.
+    a = int(math.floor(age))
+    tag = None
+    if 0 <= a <= 100:
+        if f"{sex}{a}" in have:
+            tag = f"{sex}{a}"
+        else:
+            d = (a // 10) * 10
+            while d >= 0 and tag is None:
+                if f"{sex}{d}" in have:
+                    tag = f"{sex}{d}"
+                d -= 10
+    owner.oblivion_facegen.detail_set = tag or "DEFAULT"
     return tag
 
 
@@ -222,6 +236,34 @@ def detail_variants(owner):
     return sorted(out, key=lambda x: (x[0][0], int(x[0][1:])))
 
 
+def detail_color_path(owner, base_path):
+    """Карта деталей віку для кольору: headhuman{m|f}{NN}.dds поруч з базою
+    (те саме NN, що й у вибраної нормалі). '' — якщо віку не вибрано / файлу немає."""
+    tag = owner.oblivion_facegen.detail_set if owner is not None else "DEFAULT"
+    if not base_path or not tag or tag == "DEFAULT":
+        return ""
+    d, n = os.path.split(base_path)
+    want = (os.path.splitext(n)[0] + tag + ".dds").lower()
+    try:
+        for f in os.listdir(d):
+            if f.lower() == want:
+                return os.path.join(d, f)
+    except OSError:
+        pass
+    return ""
+
+
+def _load_rgb(path, w, h):
+    """RGB зображення як масив (h, w, 3), рядки знизу вгору (як pixels у Blender)."""
+    img = game_alpha(bpy.data.images.load(path, check_existing=True))
+    iw, ih = img.size
+    if iw == 0:
+        return None
+    px = np.empty(iw * ih * 4, np.float32)
+    img.pixels.foreach_get(px)
+    return _resize_bilinear(px.reshape(ih, iw, 4), h, w)[..., :3]
+
+
 _DETAIL_ITEMS = []
 
 
@@ -255,6 +297,12 @@ def _detail_changed(self, context):
             img = game_alpha(bpy.data.images.load(path, check_existing=True))
             img.colorspace_settings.name = "Non-Color"
             n.image = img
+    # той самий вік і для кольору (headhuman{m|f}{NN}.dds) — перезапікаємо
+    if owner.oblivion_facegen.enabled:
+        try:
+            update_texture(owner)
+        except Exception:
+            logger.exception("FaceGen texture update failed")
 
 
 class OBLIVION_OT_fg_auto_detail(bpy.types.Operator):
@@ -513,6 +561,20 @@ def _resize_bilinear(img, h, w):
     return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy
 
 
+def _skin_no_specular(obj):
+    """У шейдері шкіри обличчя відблиску немає (альфа _n не читається)."""
+    mat = obj.active_material
+    if mat is None or not mat.use_nodes:
+        return
+    for n in mat.node_tree.nodes:
+        if n.bl_idname == "ShaderNodeBsdfPrincipled":
+            sock = n.inputs.get("Specular IOR Level") or n.inputs.get("Specular")
+            if sock is not None:
+                for l in list(sock.links):
+                    mat.node_tree.links.remove(l)
+                sock.default_value = 0.0
+
+
 def update_texture(owner):
     if owner is None or not owner.oblivion_facegen.enabled:
         return []
@@ -524,7 +586,7 @@ def update_texture(owner):
             continue
         node = _base_node(obj)
         egt = facegen.read_egt(egt_path)
-        delta = egt.delta(tex) / 255.0                      # рядки знизу вгору, як у Blender
+        delta = egt.game_map(tex)                           # як Oblivion.exe; рядки знизу вгору, як у Blender
         base_img = None
         base_name = obj.get("fg_base_image")
         if base_name and base_name in bpy.data.images:
@@ -546,7 +608,20 @@ def update_texture(owner):
             px[..., 3] = 1.0
         d = _resize_bilinear(delta, h, w)
         out = px.copy()
-        out[..., :3] = np.clip(px[..., :3] + d, 0.0, 1.0)
+        # FaceGenMap0 — як у Oblivion.exe (facegen.EgtFile.game_map: 30 мод, ціла
+        # арифметика, байт навколо 0.5). Шейдер шкіри гри (SKIN2000-2003.pso):
+        #   колір = (BaseMap + 2*(FaceGenMap0 - 0.5)) * FaceGenMap1 * 4
+        # FaceGenMap0 — зсуви .egt навколо 0.5, FaceGenMap1 — карта деталей віку
+        # headhuman{m|f}{NN}.dds (0.25 = без змін).
+        col = px[..., :3] + d
+        det_path = detail_color_path(owner, bpy.path.abspath(base_img.filepath_raw or base_img.filepath)
+                                     if base_img is not None else "")
+        det = _load_rgb(det_path, h, w) if det_path else None
+        if det is not None:
+            col = col * det * 4.0
+        out[..., :3] = np.clip(col, 0.0, 1.0)
+        obj["fg_detail_color"] = os.path.basename(det_path) if det is not None else ""
+        _skin_no_specular(obj)
         name = f"{obj.name}_FaceGen"
         img = bpy.data.images.get(name)
         if img is None or tuple(img.size) != (w, h):

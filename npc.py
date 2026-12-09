@@ -157,8 +157,8 @@ def build(face, data_folder, arm_obj=None, race=None, name=None, warnings=None, 
                 head._retexture(o, hair_icon)
     ctrl["oblivion_female"] = female
     # Довжина волосся керує "HairMorph" у .tri зачіски
-    if "HairMorph" in ctrl:
-        ctrl["HairMorph"] = float(face.get("hair_length") or 0.0)
+    from .head import set_hair_length
+    set_hair_length(ctrl, face.get("hair_length"))
     from . import fgsystem
     fgsystem.update_texture(ctrl)
     try:

@@ -148,17 +148,42 @@ def read_egm(path) -> EgmFile:
     return _cached(path, _load_egm)
 
 
+# Скільки текстурних мод застосовує гра (Oblivion.exe: min(N, 30), коли кількість не задана)
+GAME_TEX_MODES = 30
+
+
 class EgtFile:
     """Текстурні морфи FaceGen: sym (50, H, W, 3) float32, у одиницях 0..255,
-    рядки згори вниз (рядок 0 — верх зображення, тобто V = 1 у Blender)."""
-    def __init__(self, rows, cols, sym):
+    рядки згори вниз (рядок 0 — верх зображення, тобто V = 1 у Blender).
+    raw (50, H, W, 3) int8 і scales (50,) — як у файлі, для точної формули гри."""
+    def __init__(self, rows, cols, sym, raw=None, scales=None):
         self.rows, self.cols, self.sym = rows, cols, sym
+        self.raw, self.scales = raw, scales
 
     def delta(self, coefs):
         n = min(len(coefs), len(self.sym))
         if n == 0:
             return np.zeros((self.rows, self.cols, 3), np.float32)
         return np.tensordot(np.asarray(coefs[:n], np.float32), self.sym[:n], axes=1)
+
+    def game_map(self, coefs, max_modes=GAME_TEX_MODES):
+        """Зсув кольору так, як його рахує Oblivion.exe (BSFaceGenModel, 0x557e60):
+
+            лише перші 30 мод; c, s -> trunc(x * 256) цілі;
+            D = sum(int8 * s_int * c_int) / 65536            (одиниці 0..255)
+            байт FaceGenMap0 = trunc((floor(clamp(D, -255, 255)) + 255) * 0.5)
+        Повертає те, що додає шейдер шкіри: 2 * (байт / 255 - 0.5), float32 (H, W, 3)."""
+        if self.raw is None:
+            return self.delta(coefs[:max_modes]) / 255.0
+        n = min(len(coefs), len(self.raw), max_modes)
+        acc = np.zeros((self.rows, self.cols, 3), np.int64)
+        for i in range(n):
+            k = int(np.trunc(np.float32(coefs[i]) * 256.0)) * int(np.trunc(np.float32(self.scales[i]) * 256.0))
+            if k:
+                acc += self.raw[i].astype(np.int64) * k
+        d = np.clip(acc.astype(np.float64) / 65536.0, -255.0, 255.0)
+        byte = np.trunc((np.floor(d) + 255.0) * 0.5)
+        return (2.0 * (byte / 255.0 - 0.5)).astype(np.float32)
 
 
 def _load_egt(path):
@@ -169,15 +194,17 @@ def _load_egt(path):
     rows, cols, nsym, nasym = struct.unpack_from("<4i", buf, 8)
     px = rows * cols
     off = 64
-    morphs = []
+    morphs, raws, scales = [], [], []
     for _k in range(nsym):
         scale = struct.unpack_from("<f", buf, off)[0]
         raw = np.frombuffer(buf, dtype=np.int8, count=3 * px, offset=off + 4)
         # площинно: усі R, потім усі G, потім усі B
-        img = raw.reshape(3, rows, cols).transpose(1, 2, 0).astype(np.float32) * scale
-        morphs.append(img)
+        r = raw.reshape(3, rows, cols).transpose(1, 2, 0)
+        raws.append(r)
+        scales.append(scale)
+        morphs.append(r.astype(np.float32) * scale)
         off += 4 + 3 * px
-    return EgtFile(rows, cols, np.stack(morphs))
+    return EgtFile(rows, cols, np.stack(morphs), np.stack(raws), np.array(scales, np.float32))
 
 
 def read_egt(path) -> EgtFile:

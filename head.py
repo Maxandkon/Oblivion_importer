@@ -187,6 +187,31 @@ def _ensure_prop(ctrl, name, lo, hi):
             pass
 
 
+HAIR_KEY = "HairMorph"
+
+
+def hair_keys(ctrl):
+    """Ключі HairMorph усіх зачісок цього контролера."""
+    out = []
+    if ctrl is None:
+        return out
+    for o in bpy.data.objects:
+        if o.type != "MESH" or o.data.shape_keys is None:
+            continue
+        if o.parent != ctrl and o.get("fg_controller") != ctrl.name:
+            continue
+        kb = o.data.shape_keys.key_blocks.get(HAIR_KEY)
+        if kb is not None:
+            out.append(kb)
+    return out
+
+
+def set_hair_length(ctrl, value):
+    """Довжина волосся (LNAM у NPC, 0..1) на всі зачіски контролера."""
+    for kb in hair_keys(ctrl):
+        kb.value = max(0.0, min(1.0, float(value or 0.0)))
+
+
 def drive_keys(obj, ctrl):
     """Веде всі ключі форми obj (крім бази) від ctrl[назва_ключа]."""
     sk = obj.data.shape_keys
@@ -195,6 +220,11 @@ def drive_keys(obj, ctrl):
     from .fgsystem import FACEGEN_KEY
     for kb in sk.key_blocks[1:]:
         if kb.name == FACEGEN_KEY:
+            continue
+        if kb.name == HAIR_KEY:
+            # довжина волосся — без драйвера: повзунок змінює ключ напряму
+            # (у старих Blender драйвер на зачіску давав "Invalid Target Channel")
+            kb.driver_remove("value")
             continue
         _ensure_prop(ctrl, kb.name, 0.0, 1.0)
         kb.driver_remove("value")
