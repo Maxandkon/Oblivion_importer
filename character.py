@@ -59,6 +59,22 @@ def resolve_item(db, key, depth=0):
 TWO_HANDED = ("blade2h", "blunt2h", "staff", "bow")
 
 
+def _skin_part_of(obj):
+    """Частина тіла за текстурою шкіри в матеріалі ('hand', 'foot', 'upperbody',
+    'lowerbody') або None."""
+    mat = obj.active_material
+    if mat is None or not mat.use_nodes:
+        return None
+    for n in mat.node_tree.nodes:
+        if n.bl_idname == "ShaderNodeTexImage" and n.label == "Base" and n.image is not None:
+            name = os.path.basename(n.image.filepath_raw or n.image.filepath or n.image.name).lower()
+            for key, part in (("hand", "hand"), ("foot", "foot"), ("upperbody", "upperbody"),
+                              ("lowerbody", "lowerbody"), ("leg", "lowerbody"), ("groin", "lowerbody")):
+                if key in name:
+                    return part
+    return None
+
+
 def choose_outfit(db, items, two_handed=False):
     """[(тип, запис)] у порядку вдягання: броня перед одягом, без конфлікту слотів.
     З дворучною зброєю чи луком щит не вдягається."""
@@ -347,7 +363,9 @@ def build_character(face, data, db, race=None, name="Character", items=None,
             # голе тіло під одягом (руки з-під мантії, ноги під спідницею)
             if skin_part and o.type == "MESH" and o.active_material \
                     and "skin" in o.active_material.name.lower():
-                o["oblivion_skin_part"] = skin_part
+                # костюм на кілька слотів (тіло + руки): частину беремо з власної
+                # текстури шкіри в NIF (HandMale.dds -> руки), а не з першого слота
+                o["oblivion_skin_part"] = _skin_part_of(o) or skin_part
         created += objs
 
     # тіло
