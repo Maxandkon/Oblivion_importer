@@ -25,6 +25,8 @@ import os
 import logging
 
 import bpy
+
+from .materials import game_alpha
 from mathutils import Euler, Matrix, Vector
 
 logger = logging.getLogger(__name__)
@@ -182,7 +184,7 @@ class Library:
         bsdf = nt.nodes.get("Principled BSDF")
         if tex and bsdf is not None:
             t = nt.nodes.new("ShaderNodeTexImage")
-            t.image = bpy.data.images.load(tex, check_existing=True)
+            t.image = game_alpha(bpy.data.images.load(tex, check_existing=True))
             nt.links.new(t.outputs["Color"], bsdf.inputs["Base Color"])
             nt.links.new(t.outputs["Alpha"], bsdf.inputs["Alpha"])
         elif bsdf is not None:
@@ -349,7 +351,7 @@ def build_land(name, land, grid, origin, ltex, data_folder, tiling, warnings):
         n = nt.nodes.new("ShaderNodeTexImage")
         n.location = (-950, y)
         n.label = (lt or {}).get("edid", "default")
-        n.image = bpy.data.images.load(path, check_existing=True)
+        n.image = game_alpha(bpy.data.images.load(path, check_existing=True))
         nt.links.new(mapn.outputs[0], n.inputs[0])
         return n
 

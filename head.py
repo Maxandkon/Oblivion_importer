@@ -28,6 +28,8 @@ import re
 import logging
 
 import bpy
+
+from .materials import game_alpha
 from mathutils import Matrix, Vector
 
 from .nifmath import decode
@@ -420,7 +422,7 @@ def _retexture(obj, path):
     if mat is None or not mat.use_nodes:
         return
     nrm = find_sibling(path, "_n")
-    img = bpy.data.images.load(path, check_existing=True)
+    img = game_alpha(bpy.data.images.load(path, check_existing=True))
     if not any(n.bl_idname == "ShaderNodeTexImage" and n.label == "Base" for n in mat.node_tree.nodes):
         # текстури з NIF не було: додаємо слот, лишаючи тонування волосся між ними
         nt = mat.node_tree
@@ -443,7 +445,7 @@ def _retexture(obj, path):
         if n.label == "Base":
             n.image = img
         elif n.label == "Normal (_n)" and nrm:
-            img = bpy.data.images.load(nrm, check_existing=True)
+            img = game_alpha(bpy.data.images.load(nrm, check_existing=True))
             img.colorspace_settings.name = "Non-Color"
             n.image = img
 

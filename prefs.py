@@ -60,7 +60,7 @@ class OblivionAddonPreferences(bpy.types.AddonPreferences):
         name="Transparency",
         items=[("BLENDED", "Alpha Blend", "Smooth edges; best for beards, hair, ghosts"),
                ("DITHERED", "Dithered / Hashed", "Order independent but noisy")],
-        default="BLENDED",
+        default="DITHERED",
         update=lambda self, ctx: _refresh_materials(),
     )
 
@@ -179,7 +179,7 @@ def get_ctl_path() -> str:
 
 def get_blend_style() -> str:
     p = _prefs()
-    return getattr(p, "blend_style", "BLENDED") if p else "BLENDED"
+    return getattr(p, "blend_style", "DITHERED") if p else "DITHERED"
 
 
 _SCALE_OVERRIDE = None     # задає побудова локацій, поки наповнює бібліотеку моделей

@@ -21,6 +21,8 @@ import os
 import logging
 
 import bpy
+
+from .materials import game_alpha
 import numpy as np
 from bpy.props import (FloatProperty, BoolProperty, CollectionProperty,
                        PointerProperty, StringProperty)
@@ -250,7 +252,7 @@ def _detail_changed(self, context):
     mat = t.active_material
     for n in mat.node_tree.nodes:
         if n.bl_idname == "ShaderNodeTexImage" and n.label == "Normal (_n)":
-            img = bpy.data.images.load(path, check_existing=True)
+            img = game_alpha(bpy.data.images.load(path, check_existing=True))
             img.colorspace_settings.name = "Non-Color"
             n.image = img
 
@@ -551,6 +553,7 @@ def update_texture(owner):
             if img is not None:
                 bpy.data.images.remove(img)
             img = bpy.data.images.new(name, w, h, alpha=True)
+        game_alpha(img)
         img.pixels.foreach_set(out.astype(np.float32).ravel())
         img.update()
         img.pack()

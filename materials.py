@@ -167,10 +167,22 @@ def _find_property(shape_block, class_name: str):
     return None
 
 
+def game_alpha(img):
+    """Альфа текстур гри — окремий канал (прозорість, маска), а не множник
+    кольору. У режимі Straight Blender множить колір на альфу, і там, де
+    альфа мала, колір темніє (сітка UV в альфі хаджитів, волосся з альфою 0.78)."""
+    if img is not None:
+        try:
+            img.alpha_mode = "CHANNEL_PACKED"
+        except (TypeError, AttributeError):
+            pass
+    return img
+
+
 def _load_image(absolute_path: str, non_color: bool = False):
     if not absolute_path:
         return None
-    img = bpy.data.images.load(absolute_path, check_existing=True)
+    img = game_alpha(bpy.data.images.load(absolute_path, check_existing=True))
     if non_color:
         img.colorspace_settings.name = "Non-Color"
     return img
@@ -260,7 +272,7 @@ def flip_frames(tex_prop, slot, nif_filepath, data_folder):
 def _make_sequence(node, first_path, first_num, count):
     """Перетворює вузол зображення на послідовність кадрів: один кадр
     текстури на кадр сцени, по колу (Frames = кількість кадрів)."""
-    img = bpy.data.images.load(first_path, check_existing=False)
+    img = game_alpha(bpy.data.images.load(first_path, check_existing=False))
     img.source = "SEQUENCE"
     img.name = os.path.basename(first_path) + " [flip]"
     node.image = img
@@ -332,7 +344,7 @@ def _blend_style() -> str:
         from . import prefs
         return prefs.get_blend_style()
     except Exception:
-        return "BLENDED"
+        return "DITHERED"
 
 
 def enable_texture_alpha(mat, min_fraction=0.02):
@@ -515,12 +527,21 @@ def build_material_for_shape(
         g.link(color_out, bsdf.inputs["Base Color"])
 
     # блиск / дзеркальність
+    # Oblivion: Blinn-Phong без Френеля — колір specular x маска (_n.a) x (N.H)^glossiness.
+    # Наближення в Principled: IOR 1.5 (звичайний діелектрик), Specular IOR Level =
+    # маска (1 = вдвічі сильніше за стандарт), відтінок = specular, шорсткість з
+    # показника Blinn-Phong: alpha = sqrt(2 / (n + 2)), Roughness = sqrt(alpha).
     ior = _sock(bsdf, "IOR")
     if ior is not None:
-        ior.default_value = 1.0
+        ior.default_value = 1.5
     if mat_prop:
-        gloss = max(0.0, min(float(mat_prop.glossiness), 128.0))
-        bsdf.inputs["Roughness"].default_value = 1.0 - (gloss / 128.0) ** 0.5
+        gloss = max(1.0, min(float(mat_prop.glossiness), 1000.0))
+        bsdf.inputs["Roughness"].default_value = (2.0 / (gloss + 2.0)) ** 0.25
+        tint = _sock(bsdf, "Specular Tint")
+        sc = mat_prop.specular_color
+        if tint is not None and tint.type == "RGBA":
+            tint.default_value = (float(sc.r), float(sc.g), float(sc.b), 1.0)
+    spec = _sock(bsdf, "Specular IOR Level", "Specular")
 
     # карта нормалей (альфа = маска дзеркальності)
     if normal_abs:
@@ -529,9 +550,10 @@ def build_material_for_shape(
         n_map = g.node("ShaderNodeNormalMap", -300, -350)
         g.link(n_nrm.outputs["Color"], n_map.inputs["Color"])
         g.link(n_map.outputs["Normal"], bsdf.inputs["Normal"])
-        spec = _sock(bsdf, "Specular IOR Level", "Specular")
         if spec is not None:
             g.link(n_nrm.outputs["Alpha"], spec)
+    elif spec is not None:
+        spec.default_value = 0.0      # без _n у грі немає й відблиску
 
     # світіння
     emis = mat_prop.emissive_color if mat_prop else None
