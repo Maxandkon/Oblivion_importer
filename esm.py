@@ -117,6 +117,10 @@ def _parse_race(ctx, data):
             r["body"][sex]["textures"][BODY_PART_NAMES.get(idx, str(idx))] = ctx.s(d)
         elif typ == b"DATA" and len(d) >= 36:
             r["playable"] = bool(struct.unpack_from("<I", d, len(d) - 4)[0] & 1)
+            # 7 бонусів навичок (14 байт) + 2 байти, далі зріст Ч/Ж і вага Ч/Ж
+            mh, fh, mw, fw = struct.unpack_from("<4f", d, 16)
+            r["height"] = [round(mh, 4), round(fh, 4)]
+            r["weight"] = [round(mw, 4), round(fw, 4)]
         elif typ == b"INDX":
             idx = struct.unpack_from("<I", d)[0]
             if section == "body" and sex is None:

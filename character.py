@@ -323,6 +323,26 @@ def _import(path, arm, data, warnings):
     return res["objects"]
 
 
+def race_scale(race, female):
+    """Масштаб раси (X, Y, Z) = (вага, вага, зріст): зріст — загальний розмір,
+    вага — ширина (вікі CS: «Weight determines how wide your race is»).
+    Напр. Wood Elf (Ч) 0.95 x 0.95 x 0.9 — низький і кремезний."""
+    i = 1 if female else 0
+    try:
+        h = float((race or {}).get("height", [1.0, 1.0])[i] or 1.0)
+        w = float((race or {}).get("weight", [1.0, 1.0])[i] or 1.0)
+    except (TypeError, ValueError, IndexError):
+        return (1.0, 1.0, 1.0)
+    return (w, w, h)
+
+
+def apply_race_scale(obj, race, female):
+    sx, sy, sz = race_scale(race, female)
+    if (sx, sy, sz) != (1.0, 1.0, 1.0) and obj is not None:
+        obj.scale = (obj.scale[0] * sx, obj.scale[1] * sy, obj.scale[2] * sz)
+        obj["oblivion_race_scale"] = (sx, sy, sz)
+
+
 def build_character(face, data, db, race=None, name="Character", items=None,
                     skeleton_rel=None, female=False, with_outfit=True, warnings=None,
                     weapons="SHEATHED", quiver="ALWAYS", spare_items=None, spare=True):
@@ -457,6 +477,7 @@ def build_character(face, data, db, race=None, name="Character", items=None,
         _spare_equipment(data, arm, db, spare_items if spare_items is not None else items,
                          created, col, name, warnings)
     arm["oblivion_character"] = name
+    apply_race_scale(arm, race, female)
     return {"armature": arm, "controller": ctrl, "objects": created, "outfit": outfit, "weapon": weapon,
             "warnings": warnings, "collection": col}
 
