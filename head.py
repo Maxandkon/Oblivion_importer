@@ -446,38 +446,59 @@ def _tint(obj, rgb):
 
 
 def _retexture(obj, path):
-    """Заміняє зображення Base (і нормаль, якщо є '<нове>_n')."""
+    """Заміняє зображення Base (і нормаль '<нове>_n').
+
+    Якщо текстури з NIF не було на диску (напр. зачіски хаджитів: NIF -> Grey_Mane.dds,
+    якого немає, запис HAIR -> Mane.dds), матеріал без слотів — додаємо їх так, як
+    їх будує звичайний імпорт: колір (через тонування волосся, якщо воно є), альфу
+    для прозорого матеріалу, карту нормалей і маску відблиску з її альфи."""
     from .materials import find_sibling
     mat = obj.active_material
     if mat is None or not mat.use_nodes:
         return
+    nt = mat.node_tree
     nrm = find_sibling(path, "_n")
     img = game_alpha(bpy.data.images.load(path, check_existing=True))
-    if not any(n.bl_idname == "ShaderNodeTexImage" and n.label == "Base" for n in mat.node_tree.nodes):
-        # текстури з NIF не було: додаємо слот, лишаючи тонування волосся між ними
-        nt = mat.node_tree
+    bsdf = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"), None)
+
+    base = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeTexImage" and n.label == "Base"), None)
+    if base is not None:
+        base.image = img
+    else:
         hub = next((n for n in nt.nodes if n.bl_idname == "NodeReroute" and n.label == "Hair texture"), None)
         if hub is not None:
-            node = nt.nodes.new("ShaderNodeTexImage")
-            node.image, node.label = img, "Base"
-            node.location = (-420, 300)
-            nt.links.new(node.outputs["Color"], hub.inputs[0])
-            bsdf = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"), None)
-            if bsdf is not None and not bsdf.inputs["Alpha"].is_linked:
-                nt.links.new(node.outputs["Alpha"], bsdf.inputs["Alpha"])
+            base = nt.nodes.new("ShaderNodeTexImage")
+            base.image, base.label = img, "Base"
+            base.location = (-420, 300)
+            nt.links.new(base.outputs["Color"], hub.inputs[0])
         else:
             from .fgsystem import _ensure_base_node
-            _ensure_base_node(obj, img)
+            base = _ensure_base_node(obj, img)
+        if bsdf is not None and mat.get("oblivion_mode", "OPAQUE") != "OPAQUE" \
+                and not bsdf.inputs["Alpha"].is_linked:
+            nt.links.new(base.outputs["Alpha"], bsdf.inputs["Alpha"])
+
+    if not nrm:
         return
-    for n in mat.node_tree.nodes:
-        if n.bl_idname != "ShaderNodeTexImage":
-            continue
-        if n.label == "Base":
-            n.image = img
-        elif n.label == "Normal (_n)" and nrm:
-            img = game_alpha(bpy.data.images.load(nrm, check_existing=True))
-            img.colorspace_settings.name = "Non-Color"
-            n.image = img
+    nimg = game_alpha(bpy.data.images.load(nrm, check_existing=True))
+    nimg.colorspace_settings.name = "Non-Color"
+    n_nrm = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeTexImage" and n.label == "Normal (_n)"), None)
+    if n_nrm is not None:
+        n_nrm.image = nimg
+        return
+    if bsdf is None:
+        return
+    n_nrm = nt.nodes.new("ShaderNodeTexImage")
+    n_nrm.image, n_nrm.label = nimg, "Normal (_n)"
+    n_nrm.location = (-700, -350)
+    n_map = nt.nodes.new("ShaderNodeNormalMap")
+    n_map.location = (-300, -350)
+    nt.links.new(n_nrm.outputs["Color"], n_map.inputs["Color"])
+    if not bsdf.inputs["Normal"].is_linked:
+        nt.links.new(n_map.outputs["Normal"], bsdf.inputs["Normal"])
+    spec = bsdf.inputs.get("Specular IOR Level") or bsdf.inputs.get("Specular")
+    if spec is not None and not spec.is_linked:
+        nt.links.new(n_nrm.outputs["Alpha"], spec)
 
 
 # Окремий .tri -> сітка (коли не вибрано відповідної сітки)
