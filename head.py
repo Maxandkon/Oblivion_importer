@@ -282,7 +282,7 @@ def import_head(race_dir, arm_obj=None, female=False, include_extras=False,
     created.append(ctrl)
 
     head_space = Matrix.Identity(4)   # простір голови -> простір арматури / світу
-    order = [k for k in PART_KINDS if k in parts]
+    order = [k for k in PART_KINDS + ("beard",) if k in parts]   # beard: Sheogorath
     jobs = [(k, parts[k]) for k in order] + ([("extra", p) for p in extras] if include_extras else [])
 
     for kind, path in jobs:

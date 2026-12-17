@@ -10,7 +10,8 @@ r"""
 
 Як це лягає на Principled BSDF:
 
-    Base Color = базова текстура x колір вершин (у режимі amb/diff) x diffuse
+    Base Color = базова текстура x колір вершин (у режимі amb/diff); diffuse
+                 гра для об'єктів не використовує
     Alpha      = альфа текстури x альфа матеріалу
     Normal     = '<base>_n.dds' (або явний слот нормалей)
     Specular   = альфа-канал карти нормалей (маска дзеркальності Oblivion —
@@ -516,12 +517,12 @@ def build_material_for_shape(
             color_out = (g.mix_multiply(color_out, n_vc.outputs["Color"], -350, 250)
                          if color_out is not None else n_vc.outputs["Color"])
 
-    if mat_prop and not _is_white(mat_prop.diffuse_color):
+    # Колір diffuse з NiMaterialProperty шейдери Oblivion не читають (є лише в
+    # шейдерах трави й SpeedTree), тож текстуру ним не тонуємо: напр. Mace:1 має
+    # чорний diffuse, а в грі звичайна. Лише без текстури — як колір у в'юпорті.
+    if mat_prop and color_out is None and not _is_white(mat_prop.diffuse_color):
         d = mat_prop.diffuse_color
-        if color_out is not None:
-            color_out = g.mix_multiply(color_out, (d.r, d.g, d.b, 1.0), -150, 250)
-        else:
-            bsdf.inputs["Base Color"].default_value = (d.r, d.g, d.b, 1.0)
+        bsdf.inputs["Base Color"].default_value = (d.r, d.g, d.b, 1.0)
 
     if color_out is not None:
         g.link(color_out, bsdf.inputs["Base Color"])

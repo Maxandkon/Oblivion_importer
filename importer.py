@@ -594,7 +594,7 @@ def _import_shape(shape_block, warnings, nif_filepath, data_folder, vertex_mats=
         mesh.materials.append(mat)
         if mat.get("nif_missing_texture"):
             warnings.append(f"Shape '{name}': texture not found '{mat['nif_missing_texture']}'. "
-                            f"Set the Data folder in addon preferences or the import dialog.")
+                            f"Set the Assets folder in the addon preferences.")
     except Exception as e:
         logger.exception("Material build failed for %s", name)
         warnings.append(f"Shape '{name}' material failed: {e}")

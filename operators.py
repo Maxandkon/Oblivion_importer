@@ -38,6 +38,7 @@ class IMPORT_OT_oblivion_nif(bpy.types.Operator, ImportHelper):
         ),
         subtype="DIR_PATH",
         default="",
+        options={"HIDDEN", "SKIP_SAVE"},   # тека ресурсів береться з налаштувань аддону
     )
 
     # Параметри прив'язки скіну (лише для файлів зі скіном)
@@ -91,9 +92,6 @@ class IMPORT_OT_oblivion_nif(bpy.types.Operator, ImportHelper):
 
     def draw(self, context):
         layout = self.layout
-        box = layout.box()
-        box.label(text="Textures", icon="TEXTURE")
-        box.prop(self, "data_folder_override")
         box = layout.box()
         box.label(text="Skin binding", icon="ARMATURE_DATA")
         box.prop(self, "skeleton_source")

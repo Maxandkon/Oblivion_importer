@@ -92,6 +92,16 @@ def build(face, data_folder, arm_obj=None, race=None, name=None, warnings=None, 
                 overrides["ears"] = p
         if overrides.get("head"):
             race_dir = os.path.dirname(overrides["head"])
+        # Sheogorath: у слоті язика раси лежить борода (Beard.NIF), а в грі він має
+        # і бороду, і язик — бороду імпортуємо окремою частиною, язик стандартний.
+        t = overrides.get("tongue")
+        if t and "tongue" not in os.path.basename(t).lower():
+            overrides["beard"] = t
+            std = _resolve(data_folder, "meshes", "characters", "imperial", "tonguehuman.nif")
+            if std:
+                overrides["tongue"] = std
+            else:
+                overrides.pop("tongue")
     if race_dir is None:
         rname = (race or {}).get("edid") or face.get("race_name") or "imperial"
         race_dir = _resolve(data_folder, "meshes", "characters", rname) or \
@@ -144,6 +154,8 @@ def build(face, data_folder, arm_obj=None, race=None, name=None, warnings=None, 
             continue
         kind = o.get("oblivion_face_part")
         icon = icons.get("ears_female" if (kind == "ears" and face.get("female")) else kind)
+        if kind == "tongue" and overrides.get("beard"):
+            icon = None                     # ICON язика раси — текстура бороди
         if icon:
             tex = _resolve(data_folder, "textures", icon)
             if tex:
