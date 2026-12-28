@@ -17,6 +17,56 @@ from bpy_extras.io_utils import ImportHelper
 logger = logging.getLogger(__name__)
 
 
+def _weapon_record(path):
+    """Запис WEAP за шляхом моделі (meshes/...), якщо є таблиця гри."""
+    try:
+        from . import npc
+        db = npc.get_db()
+    except Exception:
+        return None
+    if not db:
+        return None
+    p = path.replace("/", "\\").lower()
+    i = p.rfind("\\meshes\\")
+    rel = p[i + 8:] if i >= 0 else os.path.basename(p)
+    for rec in (db.get("weapons") or {}).values():
+        if (rec.get("model") or "").replace("/", "\\").lower() == rel:
+            return rec
+    return None
+
+
+def _fit_to_character(result, path, arm, weapon_mode, move=True):
+    """«From scene»: одяг уже прив'язано до скелета персонажа (його пропорції й
+    анімація); зброю ставимо в піхви чи в руку, як при збиранні персонажа.
+    Усе кладемо в колекцію персонажа."""
+    from . import character
+    objs = result.get("objects", [])
+    prn = character._prn_of(objs)
+    rec = _weapon_record(path)
+    if rec is None and prn in ("Weapon", "SideWeapon", "BackWeapon"):
+        name = os.path.basename(path).lower()
+        kind = "staff" if "staff" in name else ("bow" if prn == "BackWeapon" else "blade1h")
+        rec = {"edid": os.path.splitext(os.path.basename(path))[0], "type": kind}
+    if rec is not None:
+        from . import weapondyn
+        mode = weapon_mode if weapon_mode in ("SHEATHED", "DRAWN") else "SHEATHED"
+        for o in objs:
+            o["oblivion_weapon"] = rec.get("edid", "")
+        if not weapondyn.make_switchable(objs, arm, rec, mode, result["warnings"]):
+            character._place_weapon(objs, arm, rec, mode, result["warnings"])
+        if rec.get("type") == "bow":
+            weapondyn.setup_bow(objs, path, arm, [o for o in bpy.data.objects
+                                                  if o.get("oblivion_weapon") and o.name.split(".")[0].lower() == "arrow:0"])
+    cols = list(arm.users_collection) if move else []
+    if cols:
+        for o in objs:
+            for c in list(o.users_collection):
+                if c not in cols:
+                    c.objects.unlink(o)
+            if cols[0] not in o.users_collection:
+                cols[0].objects.link(o)
+
+
 class IMPORT_OT_oblivion_nif(bpy.types.Operator, ImportHelper):
     """Import a TES IV: Oblivion NIF file."""
 
@@ -41,20 +91,27 @@ class IMPORT_OT_oblivion_nif(bpy.types.Operator, ImportHelper):
         options={"HIDDEN", "SKIP_SAVE"},   # тека ресурсів береться з налаштувань аддону
     )
 
-    # Параметри прив'язки скіну (лише для файлів зі скіном)
-    skeleton_source: EnumProperty(  # type: ignore
-        name="Skeleton source",
+    # Прив'язка: спершу чи прив'язувати взагалі, далі звідки брати скелет
+    bind_skin: BoolProperty(  # type: ignore
+        name="Bind skin",
         description=(
-            "Where to find the armature for binding skinned meshes. "
-            "Ignored for static and pure-skeleton files."
+            "Bind skinned meshes (clothing, armour, bodies) to a skeleton and put "
+            "weapons on their nodes. Off: import the geometry on its own"
         ),
+        default=True,
+    )
+
+    skeleton_source: EnumProperty(  # type: ignore
+        name="Skeleton",
+        description="Where the skeleton for binding comes from",
         items=[
-            ("AUTO", "Auto-detect",
-             "Find skeleton.nif next to the file, then by path heuristics, "
-             "then fall back to addon preferences"),
-            ("PICK", "Pick file manually",
-             "After clicking Import, a second file picker will appear to "
-             "choose the skeleton .nif"),
+            ("AUTO", "Auto",
+             "skeleton.nif next to the file, then by path, then the standard "
+             "skeleton from the Assets folder"),
+            ("SCENE", "From scene",
+             "Bind to the selected character or creature: its skeleton, race "
+             "proportions and animation"),
+            ("PICK", "Manual", "Choose a skeleton .nif"),
         ],
         default="AUTO",
     )
@@ -62,43 +119,73 @@ class IMPORT_OT_oblivion_nif(bpy.types.Operator, ImportHelper):
     use_beast_skeleton: BoolProperty(  # type: ignore
         name="Beastfolk",
         description=(
-            "When auto-detect would pick the human skeleton (clothing, armor, "
-            "human/elf characters), use the beast skeleton instead — for "
-            "Argonian / Khajiit body parts. Ignored when the file ships its "
-            "own skeleton or when one sits beside it on disk"
+            "Use the beast skeleton instead of the human one (Argonian / Khajiit). "
+            "Only for clothing, armour and weapons that use the shared skeleton; "
+            "files with their own skeleton ignore it"
         ),
         default=False,
     )
 
-    skip_skin_binding: BoolProperty(  # type: ignore
-        name="Don't bind skin",
-        description=(
-            "Import meshes without binding them to any armature. Useful for "
-            "inspecting the geometry of a body part in isolation"
-        ),
-        default=False,
+    weapon_mode: EnumProperty(  # type: ignore
+        name="Weapon",
+        description="Where a weapon goes on the skeleton (same as the Weapon switch on the panel)",
+        items=[
+            ("SHEATHED", "Sheathed", "Where the weapon's own Prn tag puts it (side / back)"),
+            ("DRAWN", "In hand", "Blade in the right hand, scabbard stays on the hip; bows in the left hand"),
+        ],
+        default="SHEATHED",
     )
 
-    # Шлях для skeleton_source == "PICK": поле з кнопкою вибору в діалозі.
     picked_skeleton_path: StringProperty(  # type: ignore
         name="Skeleton file",
-        description=(
-            "Path to skeleton.nif to use for binding. Only used when "
-            "Skeleton source is set to 'Pick file manually'"
-        ),
+        description="skeleton.nif to bind to (Manual)",
         subtype="FILE_PATH",
         default="",
     )
 
+    def invoke(self, context, event):
+        from .panel import get_target
+        arm = get_target(context)
+        # вибрано персонажа / істоту -> одразу «From scene»
+        if arm is not None and (arm.get("oblivion_character") or arm.get("oblivion_creature")):
+            self.skeleton_source = "SCENE"
+        elif self.skeleton_source == "SCENE":
+            self.skeleton_source = "AUTO"
+        m = getattr(context.scene, "oblivion_weapon_mode", "SHEATHED")
+        self.weapon_mode = m if m in ("SHEATHED", "DRAWN") else "SHEATHED"
+        return ImportHelper.invoke(self, context, event)
+
     def draw(self, context):
+        from .panel import get_target
         layout = self.layout
         box = layout.box()
-        box.label(text="Skin binding", icon="ARMATURE_DATA")
-        box.prop(self, "skeleton_source")
-        if self.skeleton_source == "PICK":
-            box.prop(self, "picked_skeleton_path")
-        box.prop(self, "use_beast_skeleton")
-        box.prop(self, "skip_skin_binding")
+        box.prop(self, "bind_skin", icon="ARMATURE_DATA")
+        col = box.column()
+        col.enabled = self.bind_skin
+        col.row().prop(self, "skeleton_source", expand=True)
+        if self.skeleton_source == "AUTO":
+            col.prop(self, "use_beast_skeleton")
+            note = col.column(align=True)
+            note.scale_y = 0.8
+            note.label(text="Only for clothing, armour and weapons", icon="INFO")
+            note.label(text="that use the shared skeleton")
+        elif self.skeleton_source == "SCENE":
+            arm = get_target(context)
+            if arm is None:
+                col.label(text="Select a character first", icon="ERROR")
+                col.label(text="(its skeleton or any part of it)")
+            else:
+                who = arm.get("oblivion_character") or arm.get("oblivion_creature") or arm.name
+                col.label(text=f"Bind to: {who}", icon="OUTLINER_OB_ARMATURE")
+        else:
+            col.prop(self, "picked_skeleton_path")
+        # положення зброї — однаково для всіх трьох джерел скелета
+        wb = layout.box()
+        wb.enabled = self.bind_skin
+        wb.row().prop(self, "weapon_mode", expand=True)
+        note = wb.row()
+        note.scale_y = 0.8
+        note.label(text="Only for weapons", icon="INFO")
 
     def execute(self, context):
         # Імпорт тут, а не на початку файлу: якщо pyffi не завантажиться,
@@ -115,20 +202,37 @@ class IMPORT_OT_oblivion_nif(bpy.types.Operator, ImportHelper):
         paths = [os.path.join(self.directory, f.name) for f in self.files if f.name] \
             if self.files and self.directory else [self.filepath]
 
+        scene_arm = None
+        if self.bind_skin and self.skeleton_source == "SCENE":
+            from .panel import get_target
+            scene_arm = get_target(context)
+            if scene_arm is None:
+                self.report({"ERROR"}, "From scene: select a character (its skeleton or any part) first")
+                return {"CANCELLED"}
+
         n_ok = 0
         skeletons = {}           # файли цього імпорту мають спільний скелет
         for path in paths:
             try:
                 data = nif_parser.load_nif(path)
-                result = importer.import_nif(
-                    data, path,
-                    data_folder=data_folder,
-                    skeleton_source=self.skeleton_source,
-                    use_beast_skeleton=self.use_beast_skeleton,
-                    skip_skin_binding=self.skip_skin_binding,
-                    picked_skeleton_path=self.picked_skeleton_path,
-                    skeleton_cache=skeletons,
-                )
+                if scene_arm is not None:
+                    result = importer.import_nif(data, path, data_folder=data_folder,
+                                                 arm_override=scene_arm)
+                    _fit_to_character(result, path, scene_arm, self.weapon_mode)
+                else:
+                    result = importer.import_nif(
+                        data, path,
+                        data_folder=data_folder,
+                        skeleton_source=self.skeleton_source,
+                        use_beast_skeleton=self.use_beast_skeleton,
+                        skip_skin_binding=not self.bind_skin,
+                        picked_skeleton_path=self.picked_skeleton_path,
+                        skeleton_cache=skeletons,
+                    )
+                    root = result.get("root")
+                    if self.bind_skin and root is not None and root.type == "ARMATURE" \
+                            and result.get("kind") != "skeleton":
+                        _fit_to_character(result, path, root, self.weapon_mode, move=False)
             except ValueError as e:
                 self.report({"ERROR"}, f"{os.path.basename(path)}: {e}")
                 continue
@@ -213,6 +317,8 @@ class IMPORT_OT_oblivion_kf(bpy.types.Operator, ImportHelper):
         ad.action = action
         if hasattr(action, "slots") and action.slots and ad.action_slot is None:
             ad.action_slot = action.slots[0]
+        from . import weapondyn
+        weapondyn.on_action_change(arm, action)
         if self.set_scene_range:
             context.scene.frame_start, context.scene.frame_end = int(f0), int(round(f1))
             context.scene.frame_set(int(f0))

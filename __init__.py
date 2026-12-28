@@ -5,7 +5,7 @@ Oblivion NIF Tools — аддон Blender для імпорту файлів TES
 bl_info = {
     "name": "Oblivion NIF Tools",
     "author": "Maxandkon",
-    "version": (1, 0, 20),
+    "version": (1, 0, 25),
     "blender": (4, 0, 0),
     "location": "File > Import > Oblivion NIF / KF · View3D > Sidebar > Oblivion",
     "description": "Import TES IV: Oblivion meshes, animations, characters, creatures and locations (test release)",
@@ -41,6 +41,7 @@ from . import character
 from . import operators
 from . import prefs
 from . import panel
+from . import weapondyn
 
 
 def menu_import(self, context):
@@ -52,13 +53,14 @@ classes = (
     prefs.OblivionAddonPreferences,
     operators.IMPORT_OT_oblivion_nif,
     operators.IMPORT_OT_oblivion_kf,
-) + fgsystem.classes + npc.classes + location.classes + anims.classes + panel.classes
+) + fgsystem.classes + npc.classes + location.classes + anims.classes + weapondyn.classes + panel.classes
 
 
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     panel.register_props()
+    weapondyn.register_props()
     location.register_props()
     fgsystem.register_props()
     bpy.types.TOPBAR_MT_file_import.append(menu_import)
@@ -67,6 +69,7 @@ def register():
 def unregister():
     bpy.types.TOPBAR_MT_file_import.remove(menu_import)
     panel.unregister_props()
+    weapondyn.unregister_props()
     location.unregister_props()
     fgsystem.unregister_props()
     for cls in reversed(classes):

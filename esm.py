@@ -31,7 +31,7 @@ import struct
 import sys
 import zlib
 
-WANTED = (b"RACE", b"NPC_", b"HAIR", b"EYES", b"CLOT", b"ARMO", b"LVLI", b"WEAP", b"CREA", b"AMMO")
+WANTED = (b"RACE", b"NPC_", b"HAIR", b"EYES", b"CLOT", b"ARMO", b"LVLI", b"WEAP", b"CREA", b"AMMO", b"WATR")
 # розміщувані об'єкти (NAME у REFR) -> таблиця "bases"
 BASE_TYPES = (b"STAT", b"DOOR", b"CONT", b"FURN", b"ACTI", b"LIGH", b"MISC", b"FLOR", b"TREE",
               b"BOOK", b"INGR", b"ALCH", b"KEYM", b"APPA", b"SGST", b"SLGM", b"SBSP")
@@ -306,6 +306,8 @@ def _parse_cell_header(ctx, data):
             c["grid"] = list(struct.unpack_from("<ii", d))
         elif t == b"XCLW" and len(d) >= 4:
             c["water"] = struct.unpack_from("<f", d)[0]
+        elif t == b"XCWT" and len(d) >= 4:
+            c["water_type"] = ctx.key(struct.unpack_from("<I", d)[0])
         elif t == b"XCLL" and len(d) >= 36:
             c["light"] = {"ambient": list(d[0:3]), "directional": list(d[4:7]), "fog": list(d[8:11]),
                           "fog_near": struct.unpack_from("<f", d, 12)[0],
@@ -331,17 +333,51 @@ def _parse_lvli(ctx, data):
     return l
 
 
+def _parse_watr(ctx, data):
+    """Тип води (WATR): текстура-деталь, прозорість, кольори й параметри шейдера.
+    DATA (102 байти): 11 float (вітер, хвилі, Sun power, Reflectivity, Fresnel,
+    прокрутка X/Y, туман), кольори Shallow/Deep/Reflection (RGBA байти),
+    Texture blend (байт), 10 float (дощ / зміщення), uint16 шкода."""
+    w = {"edid": "", "texture": "", "opacity": 255, "flags": 0}
+    for t, d in _subrecords(data):
+        if t == b"EDID":
+            w["edid"] = ctx.s(d)
+        elif t == b"TNAM":
+            w["texture"] = ctx.s(d)
+        elif t == b"ANAM" and d:
+            w["opacity"] = d[0]
+        elif t == b"FNAM" and d:
+            w["flags"] = d[0]                      # 1 шкодить, 2 відбиває
+        elif t == b"DATA" and len(d) >= 60:
+            f = [round(x, 5) for x in struct.unpack_from("<11f", d, 0)]
+            (w["wind_velocity"], w["wind_direction"], w["wave_amplitude"], w["wave_frequency"],
+             w["sun_power"], w["reflectivity"], w["fresnel"], w["scroll_x"], w["scroll_y"],
+             w["fog_near"], w["fog_far"]) = f
+            w["shallow"] = list(d[44:47])
+            w["deep"] = list(d[48:51])
+            w["reflection"] = list(d[52:55])
+            w["texture_blend"] = d[56]
+            if len(d) >= 102:
+                w["damage"] = struct.unpack_from("<H", d, 100)[0]
+        elif t == b"DATA" and len(d) >= 2:
+            w["damage"] = struct.unpack_from("<H", d, len(d) - 2)[0]
+        elif t == b"GNAM" and len(d) >= 12:
+            w["variants"] = [ctx.key(x) if x else None for x in struct.unpack_from("<3I", d)]  # день, ніч, під водою
+    return w
+
+
 _PARSERS = {b"CLOT": ("clothing", _parse_wearable), b"ARMO": ("armor", _parse_wearable),
             b"LVLI": ("leveled", _parse_lvli), b"WEAP": ("weapons", _parse_weap), b"CREA": ("creatures", _parse_crea), b"AMMO": ("ammo", _parse_weap),
             b"LTEX": ("ltex", _parse_ltex),b"RACE": ("races", _parse_race), b"NPC_": ("npcs", _parse_npc),
-            b"HAIR": ("hairs", _parse_simple), b"EYES": ("eyes", _parse_simple)}
+            b"HAIR": ("hairs", _parse_simple), b"EYES": ("eyes", _parse_simple),
+            b"WATR": ("waters", _parse_watr)}
 
 
 def read_plugin(path, db=None, encoding="cp1252", progress=None):
     """Додає записи одного плагіна до таблиці db і повертає її."""
     db = db if db is not None else {}
     for k in ("races", "npcs", "hairs", "eyes", "clothing", "armor", "leveled", "weapons", "creatures",
-              "ammo", "bases", "ltex", "cells", "worlds"):
+              "ammo", "bases", "ltex", "cells", "worlds", "waters"):
         db.setdefault(k, {})
     db.setdefault("plugins", [])
     plugin = os.path.basename(path)
@@ -425,8 +461,13 @@ def _index_cells(f, ctx, db, plugin, start, end, world, top=False):
         typ = h[:4]
         if typ == b"GRUP":
             gsize, label, gtype = struct.unpack_from("<I4si", h, 4)
-            if gtype == 6 and last is not None:                       # дочірні записи комірки
-                last.setdefault("sources", []).append([plugin, pos])
+            if gtype == 6:                                            # дочірні записи комірки
+                # власник групи — у її мітці (FormID комірки), а не «попередній
+                # CELL»: інакше група видаленої / пропущеної комірки дістається сусідові
+                owner = db["cells"].get(ctx.key(struct.unpack_from("<I", label)[0]))
+                owner = owner if owner is not None else last
+                if owner is not None:
+                    owner.setdefault("sources", []).append([plugin, pos])
             elif gtype == 1:                                          # дочірні записи світу
                 wkey = ctx.key(struct.unpack_from("<I", label)[0])
                 _index_cells(f, ctx, db, plugin, pos + 20, pos + gsize, wkey, top=True)
@@ -441,6 +482,7 @@ def _index_cells(f, ctx, db, plugin, start, end, world, top=False):
             key = ctx.key(fid)
             if typ == b"WRLD":
                 w = db["worlds"].setdefault(key, {})
+                w.setdefault("parent", None)        # ключ є і без WNAM: ознака нової таблиці
                 for t, d in _subrecords(data):
                     if t == b"EDID":
                         w["edid"] = ctx.s(d)
@@ -448,6 +490,10 @@ def _index_cells(f, ctx, db, plugin, start, end, world, top=False):
                         w["name"] = ctx.s(d)
                     elif t == b"DNAM" and len(d) >= 8:
                         w["land_height"], w["water_height"] = struct.unpack_from("<ff", d)
+                    elif t == b"NAM2" and len(d) >= 4:
+                        w["water_type"] = ctx.key(struct.unpack_from("<I", d)[0])
+                    elif t == b"WNAM" and len(d) >= 4:          # батьківський світ (міста -> Tamriel)
+                        w["parent"] = ctx.key(struct.unpack_from("<I", d)[0])
                 w["plugin"] = plugin
                 last = None
             else:
@@ -615,18 +661,114 @@ def form_key(plugin, formid):
     return f"{plugin}:{formid & 0xFFFFFF:06X}"
 
 
+def land_report(plugins, world_edid, coords):
+    """Друкує все про рельєф вказаних комірок: звідки береться LAND, його
+    висоти, текстури та стики з сусідами (для пошуку зіпсованих комірок)."""
+    db = read_plugins(plugins, "auto")
+    paths = {os.path.basename(p): p for p in plugins}
+    wk = [k for k, w in db["worlds"].items() if (w.get("edid") or "").lower() == world_edid.lower()]
+    if not wk:
+        print("world not found:", world_edid, "| worlds:", sorted(w.get("edid", "") for w in db["worlds"].values()))
+        return
+    wk = wk[0]
+    grid = {}
+    dup = []
+    for k, c in db["cells"].items():
+        if c.get("world") == wk and c.get("grid") is not None and not c.get("persistent"):
+            g = tuple(c["grid"])
+            if g in grid:
+                dup.append((g, grid[g], k))
+            grid[g] = k
+    print(f"world {world_edid} = {wk}, parent {db['worlds'][wk].get('parent')}, "
+          f"{len(grid)} cells, duplicate grid cells: {dup[:10]}")
+
+    def land_of(g):
+        k = grid.get(g)
+        if not k:
+            return None, []
+        info, land = [], None
+        for plugin, off in db["cells"][k].get("sources", []):
+            with open(paths[plugin], "rb") as f:
+                f.seek(off)
+                h = f.read(20)
+                lab = struct.unpack_from("<I", h, 8)[0]
+            part = read_cell_children(paths[plugin], off)
+            info.append((plugin, off, f"group label {lab:08X}", "LAND" if part["land"] else "no LAND"))
+            if part["land"] is not None:
+                land = part["land"]
+        return land, info
+
+    def edge(h, side):
+        if side == "W":
+            return [h[y][0] for y in range(33)]
+        if side == "E":
+            return [h[y][32] for y in range(33)]
+        if side == "S":
+            return list(h[0])
+        return list(h[32])
+
+    for i in range(0, len(coords) - 1, 2):
+        g = (coords[i], coords[i + 1])
+        k = grid.get(g)
+        c = db["cells"].get(k, {})
+        print(f"\n== cell {g}: key {k} edid {c.get('edid', '')!r} plugin {c.get('plugin')}")
+        land, info = land_of(g)
+        for row in info:
+            print("   source", *row)
+        if land is None:
+            print("   no LAND")
+            continue
+        hs = land.get("heights")
+        if hs:
+            flat = [v for r in hs for v in r]
+            print(f"   heights min {min(flat):.0f} max {max(flat):.0f}")
+        print("   base textures (BTXT per quad):", land["base"])
+        print("   layers:", [(l["quad"], l["layer"], l["ltex"], len(l["alpha"])) for l in land["layers"]])
+        missing = [l["ltex"] for l in land["layers"] if l["ltex"] and l["ltex"] not in db.get("ltex", {})]
+        missing += [b for b in land["base"] if b and b not in db.get("ltex", {})]
+        print("   LTEX not in table:", missing, "| vertex colours:", bool(land.get("colors")))
+        for side, dg, other in (("W", (-1, 0), "E"), ("E", (1, 0), "W"), ("S", (0, -1), "N"), ("N", (0, 1), "S")):
+            nl, _ = land_of((g[0] + dg[0], g[1] + dg[1]))
+            if hs and nl and nl.get("heights"):
+                d = max(abs(a - b) for a, b in zip(edge(hs, side), edge(nl["heights"], other)))
+                print(f"   seam {side}: max height gap {d:.0f}")
+
+
 def main(argv):
     import argparse
     ap = argparse.ArgumentParser(description="Dump Oblivion RACE/NPC_/HAIR/EYES face data to JSON")
     ap.add_argument("plugins", nargs="+", help="Oblivion.esm first, then .esp files in load order")
     ap.add_argument("-o", "--output", default="oblivion_faces.json")
+    ap.add_argument("--waters", action="store_true",
+                    help="Write only water types (WATR) and which cells / worlds use them")
+    ap.add_argument("--land", nargs="+", metavar="ARG",
+                    help="Diagnose terrain: WORLD X Y [X Y ...] (world EDID, e.g. BravilWorld 16 -11)")
     a = ap.parse_args(argv)
+    missing = [p for p in a.plugins if not os.path.isfile(p)]
+    for p in missing:
+        print(f"skipped (no such file): {p}", file=sys.stderr)
+    a.plugins = [p for p in a.plugins if os.path.isfile(p)]
+    if not a.plugins:
+        return
+    if a.land:
+        return land_report(a.plugins, a.land[0], [int(v) for v in a.land[1:]])
     db = read_plugins(a.plugins, "auto",
                       progress=lambda x: print(f"\r{x * 100:5.1f}%", end="", file=sys.stderr))
     print(file=sys.stderr)
     first = os.path.abspath(a.plugins[0])
     db["meta"] = {"data": os.path.dirname(first), "encoding": db.get("encoding", "cp1252"), "include_mods": False,
                   "plugins": [[os.path.basename(p), int(os.path.getmtime(p)), os.path.getsize(p)] for p in a.plugins]}
+    if a.waters:
+        out = {"waters": db["waters"],
+               "cells": {k: {"edid": c.get("edid", ""), "water_type": c["water_type"]}
+                         for k, c in db["cells"].items() if c.get("water_type")},
+               "worlds": {k: {"edid": w.get("edid", ""), "water_type": w["water_type"]}
+                          for k, w in db["worlds"].items() if w.get("water_type")},
+               "plugins": db["plugins"]}
+        save_json(out, a.output)
+        print(f"{a.output}: {len(out['waters'])} water types, {len(out['cells'])} cells, "
+              f"{len(out['worlds'])} worlds")
+        return
     save_json(db, a.output)
     print(f"{a.output}: {len(db['races'])} races, {len(db['npcs'])} NPCs, "
           f"{len(db['hairs'])} hairs, {len(db['eyes'])} eyes, {len(db['clothing'])} clothing, "

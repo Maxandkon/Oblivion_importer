@@ -137,6 +137,10 @@ def _attach_rigid(objs, arm, bone, keep_scabbard=False):
     return True
 
 
+def _prn_of(objs):
+    return next((o.get("nif_prn") for o in objs if o.get("nif_prn")), None)
+
+
 def _flip_on_back(objs, arm):
     """Посохи мають той самий 'Prn BackWeapon', що й луки, але змодельовані
     догори ногами: за спиною гра показує їх навершям угору. Повертаємо на
@@ -161,9 +165,6 @@ def _flip_on_back(objs, arm):
         o["nif_prn_local"] = [x for row in new_local for x in row]
         o["oblivion_flipped"] = True
 
-
-def _prn_of(objs):
-    return next((o.get("nif_prn") for o in objs if o.get("nif_prn")), None)
 
 
 def _place_weapon(objs, arm, weapon, mode, warnings):
@@ -208,13 +209,13 @@ def _import_quiver(data, arm, db, items, warnings):
     q = _import(p, arm, data, warnings)
     for o in q:
         o["oblivion_weapon"] = ammo.get("edid", "")
-        # вдягається лише сагайдак зі стрілами; окрема стріла —
-        # та, що накладається анімацією
-        if o.type == "MESH" and o.name.split(".")[0].lower() == "arrow:0":
-            o.hide_set(True)
-            o.hide_render = True
+    # Arrow:0 — верхня стріла сагайдака: її ж лук накладає під час пострілу
+    # (див. weapondyn.setup_bow), до того вона лежить у сагайдаку
     if not _prn_of(q):
         _attach_rigid(q, arm, "Quiver")
+    from . import weapondyn
+    count = sum(int(c or 0) for k, c in (items or []) if resolve_item(db or {}, k)[1] is ammo)
+    weapondyn.quiver_count(q, count or 1)
     return q
 
 
@@ -236,9 +237,13 @@ def _import_weapon(data, arm, db, items, mode, warnings, quiver="ALWAYS"):
     objs = _import(path, arm, data, warnings)
     # вузла з Prn зброї може не бути (у гоблінів немає SideWeapon) — див. нижче
     warnings[n0:] = [w for w in warnings[n0:] if not w.startswith("Parent bone '")]
-    _place_weapon(objs, arm, weapon, mode, warnings)
     for o in objs:
         o["oblivion_weapon"] = weapon.get("edid", "")
+    from . import weapondyn
+    if not weapondyn.make_switchable(objs, arm, weapon, mode, warnings):
+        _place_weapon(objs, arm, weapon, mode, warnings)
+    if weapon.get("type") == "bow":
+        weapondyn.setup_bow(objs, path, arm, out)
     out += objs
     return weapon, out
 

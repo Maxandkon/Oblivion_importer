@@ -106,6 +106,8 @@ def assign(arm, action, set_range=True):
     ad.action = action
     if hasattr(action, "slots") and action.slots and getattr(ad, "action_slot", None) is None:
         ad.action_slot = action.slots[0]
+    from . import weapondyn
+    weapondyn.on_action_change(arm, action)
     if set_range:
         sc = bpy.context.scene
         f0, f1 = action.frame_range

@@ -87,6 +87,8 @@ class OBLIVION_OT_set_action(bpy.types.Operator):
         ad.action = act
         if hasattr(act, "slots") and act.slots and ad.action_slot is None:
             ad.action_slot = act.slots[0]
+        from . import weapondyn
+        weapondyn.on_action_change(arm, act)
         sc = context.scene
         if act.use_frame_range:
             sc.frame_start, sc.frame_end = int(act.frame_start), int(act.frame_end)
@@ -126,6 +128,8 @@ class OBLIVION_OT_rest_pose(bpy.types.Operator):
             arm.animation_data.action = None
         for pb in arm.pose.bones:
             pb.matrix_basis.identity()
+        from . import weapondyn
+        weapondyn.on_action_change(arm, None)
         return {"FINISHED"}
 
 
@@ -228,6 +232,12 @@ class VIEW3D_PT_oblivion(bpy.types.Panel):
             n = len(anims.list_kf(anims.anim_folder(target)))
             sub.operator("oblivion.pick_animation", text=f"Animation… ({n})" if n else "Animation…", icon="IMPORT")
             row.operator("oblivion.rest_pose", text="", icon="ARMATURE_DATA")
+            from . import weapondyn
+            if weapondyn.DRAWN_PROP in target:
+                r2 = c.row(align=True)
+                drawn = target.get(weapondyn.DRAWN_PROP, 0.0) >= 0.5
+                r2.operator("oblivion.change_draw", text="Sheathe" if drawn else "Draw",
+                            icon="TRIA_DOWN" if drawn else "TRIA_UP")
             current = target.animation_data.action if target.animation_data else None
             group = None
             for act in anims.actions_for(target):

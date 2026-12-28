@@ -76,6 +76,29 @@ def world_grid(db, world):
             and c.get("sources")}
 
 
+def _untextured(ld):
+    return not any(ld.get("base") or []) and not ld.get("layers")
+
+
+def _land_or_parent(db, world, grid, ld, cache):
+    """Світи міст (BravilWorld, AnvilWorld…) — дочірні до Tamriel, і гра
+    малює в них рельєф батьківського світу. Власні LAND цих світів — старі
+    копії: частина без жодної текстури і з висотами, що не стикуються з
+    сусідами. Тому, де в батьківському світі є LAND з тими ж координатами,
+    беремо його; свій — лише якщо батьківського немає."""
+    parent = (db.get("worlds", {}).get(world) or {}).get("parent")
+    if not parent:
+        return ld
+    key = cache.get(("grid", parent))
+    if key is None:
+        key = cache[("grid", parent)] = world_grid(db, parent)
+    pk = key.get(tuple(grid))
+    if not pk:
+        return ld
+    _r, pl = _read_cell(db, pk, cache)
+    return pl if pl is not None else ld
+
+
 def _read_cell(db, key, cache):
     """Об'єднані посилання (порядок завантаження: пізніші плагіни змінюють / видаляють) і рельєф."""
     from . import esm
@@ -274,6 +297,118 @@ def _quads_of(x, y):
     return qs
 
 
+def _group_socket(ng, name, in_out, kind):
+    if hasattr(ng, "interface"):               # 4.0+
+        return ng.interface.new_socket(name, in_out=in_out, socket_type=kind)
+    return (ng.inputs if in_out == "INPUT" else ng.outputs).new(kind, name)
+
+
+def _land_texture_path(lt, data_folder, suffix=""):
+    """Шлях текстури LTEX (або Default.dds гри, коли текстури немає)."""
+    from .npc import _resolve
+    icon = (lt or {}).get("icon") or "Default.dds"
+    if suffix:
+        icon = os.path.splitext(icon)[0] + suffix + ".dds"
+    return _resolve(data_folder, "textures", "landscape", icon)
+
+
+def _land_group(name, entries, slots, land, ltex, data_folder, tiling, warnings):
+    """Уся схема рельєфу в одній групі вузлів: текстури LTEX і їхні _n,
+    змішані вагами шарів, колір вершин. Назовні — лише Color і Normal."""
+    from .materials import _load_image
+    ng = bpy.data.node_groups.new(f"{name} Terrain", "ShaderNodeTree")
+    _group_socket(ng, "Tiling", "INPUT", "NodeSocketFloat")
+    _group_socket(ng, "Color", "OUTPUT", "NodeSocketColor")
+    _group_socket(ng, "Normal", "OUTPUT", "NodeSocketVector")
+    N, L = ng.nodes, ng.links
+    gi = N.new("NodeGroupInput"); gi.location = (-1700, 0)
+    go = N.new("NodeGroupOutput"); go.location = (600, 0)
+    uvn = N.new("ShaderNodeUVMap"); uvn.location = (-1500, 200); uvn.uv_map = "UVMap"
+    xyz = N.new("ShaderNodeCombineXYZ"); xyz.location = (-1500, 0)
+    xyz.inputs[2].default_value = 1.0
+    L.new(gi.outputs["Tiling"], xyz.inputs[0]); L.new(gi.outputs["Tiling"], xyz.inputs[1])
+    mapn = N.new("ShaderNodeMapping"); mapn.location = (-1300, 100)
+    mapn.label = "Tiling (per cell)"
+    L.new(uvn.outputs[0], mapn.inputs["Vector"]); L.new(xyz.outputs[0], mapn.inputs["Scale"])
+
+    tex = {}
+    # Семплерів текстур у шейдері обмаль (EEVEE 4.1 — близько 16 на матеріал):
+    # кольорові текстури потрібні всі, карти _n — скільки влізе, від основних.
+    MAX_IMAGES = 16
+    keys = list(dict.fromkeys(k for _kind, k in entries))
+    with_normals = set(keys[:max(0, MAX_IMAGES - len(keys))])
+
+    def tex_nodes(k, y):
+        # одна текстура — один вузол, навіть якщо вона і основна, і шар
+        if k in tex:
+            return tex[k]
+        lt = ltex.get(k) if k != "default" else None
+        if k != "default" and lt is None:
+            warnings.append(f"Land texture record not found: {k} (game default used)")
+        path = _land_texture_path(lt, data_folder)
+        if not path and lt and lt.get("icon"):
+            warnings.append(f"Land texture not found: textures\\landscape\\{lt['icon']} (game default used)")
+            path = _land_texture_path(None, data_folder)
+        label = (lt or {}).get("edid", "Default")
+        if path:
+            c = N.new("ShaderNodeTexImage"); c.image = game_alpha(bpy.data.images.load(path, check_existing=True))
+            L.new(mapn.outputs[0], c.inputs[0])
+        else:                    # немає навіть Default.dds: нейтральний земляний колір
+            c = N.new("ShaderNodeRGB"); c.outputs[0].default_value = (0.18, 0.15, 0.1, 1.0)
+            label += " (missing)"
+        c.location = (-950, y); c.label = label
+        npath = _land_texture_path(lt, data_folder, "_n") if path and k in with_normals else None
+        if npath:
+            n = N.new("ShaderNodeTexImage"); n.image = _load_image(npath, non_color=True)
+            L.new(mapn.outputs[0], n.inputs[0])
+        else:                    # без _n — рівна нормаль
+            n = N.new("ShaderNodeRGB"); n.outputs[0].default_value = (0.5, 0.5, 1.0, 1.0)
+        n.location = (-700, y); n.label = label + " _n"
+        tex[k] = (c.outputs[0], n.outputs[0])
+        return tex[k]
+
+    attrs = {}
+
+    def weight(an, ch, y):
+        if an not in attrs:
+            a = N.new("ShaderNodeAttribute"); a.attribute_name = an; a.location = (-1300, y)
+            sep = N.new("ShaderNodeSeparateColor"); sep.location = (-1100, y)
+            L.new(a.outputs["Color"], sep.inputs[0])
+            attrs[an] = (a, sep)
+        a, sep = attrs[an]
+        return a.outputs["Alpha"] if ch == 3 else sep.outputs[ch]
+
+    def mix(fac, a, b, x, y, blend="MIX"):
+        m = N.new("ShaderNodeMix"); m.data_type, m.blend_type = "RGBA", blend
+        m.location = (x, y)
+        if isinstance(fac, float):
+            m.inputs[0].default_value = fac
+        else:
+            L.new(fac, m.inputs[0])
+        L.new(a, m.inputs[6]); L.new(b, m.inputs[7])
+        return m.outputs[2]
+
+    col = nrm = None
+    y = 600
+    for i, (kind, k) in enumerate(entries):
+        c, n = tex_nodes(k, y)
+        if col is None:
+            col, nrm = c, n
+        else:
+            an, ch = slots[i - 1]
+            w = weight(an, ch, y)
+            col = mix(w, col, c, -400, y)
+            nrm = mix(w, nrm, n, -200, y)
+        y -= 300
+    if land.get("colors"):
+        vc = N.new("ShaderNodeVertexColor"); vc.layer_name = "LandColor"; vc.location = (-200, 800)
+        col = mix(1.0, col, vc.outputs["Color"], 100, 600, "MULTIPLY")
+    nm = N.new("ShaderNodeNormalMap"); nm.uv_map = "UVMap"; nm.location = (300, -200)
+    L.new(nrm, nm.inputs["Color"])
+    L.new(col, go.inputs["Color"]); L.new(nm.outputs["Normal"], go.inputs["Normal"])
+    return ng
+
+
 def build_land(name, land, grid, origin, ltex, data_folder, tiling, warnings):
     """Сітка рельєфу однієї зовнішньої комірки, відносно початку координат."""
     from .npc import _resolve
@@ -316,96 +451,180 @@ def build_land(name, land, grid, origin, ltex, data_folder, tiling, warnings):
             lx, ly = p % 17, p // 17
             i = (oy + ly) * 33 + ox + lx
             arr[i] = max(arr[i], float(a))
-    names = {}
-    for kind, table in (("b", base_w), ("l", layer_w)):
-        for k, arr in table.items():
-            an = f"{kind}{len(names)}"
-            names[(kind, k)] = an
-            at = me.attributes.new(an, "FLOAT", "POINT")
-            at.data.foreach_set("value", arr)
+    # Порядок шарів: основні текстури, далі шари за номером. Вага першого не
+    # потрібна (він — підкладка). Ваги пакуємо по 4 в атрибути кольору: окремий
+    # атрибут на кожну текстуру швидко вичерпує ліміт атрибутів GPU, і тоді
+    # EEVEE малює клітинку рожевою або читає замість ваг сміття (нормалі —
+    # синє, сіре/біле).
+    entries = [("b", k) for k in base_w] + sorted((("l", k) for k in layer_w), key=lambda e: layer_order[e[1]])
+    arrays = [(base_w if kind == "b" else layer_w)[k] for kind, k in entries[1:]]
+    slots = []                                   # (атрибут, канал 0..3) для entries[1:]
+    for g in range(0, len(arrays), 4):
+        chunk = arrays[g:g + 4]
+        an = f"LandW{g // 4}"
+        at = me.color_attributes.new(an, "FLOAT_COLOR", "POINT")
+        flat = []
+        for i in range(1089):
+            v = [arr[i] for arr in chunk] + [0.0] * (4 - len(chunk))
+            flat += v
+        at.data.foreach_set("color", flat)
+        slots += [(an, c) for c in range(len(chunk))]
 
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
-    nt = mat.node_tree
-    bsdf = nt.nodes.get("Principled BSDF")
+    bsdf = mat.node_tree.nodes.get("Principled BSDF")
     bsdf.inputs["Roughness"].default_value = 0.9
-    uvn = nt.nodes.new("ShaderNodeUVMap")
-    uvn.location = (-1400, 0)
-    mapn = nt.nodes.new("ShaderNodeMapping")
-    mapn.location = (-1200, 0)
-    mapn.label = "Tiling (per cell)"
-    mapn.inputs["Scale"].default_value = (tiling, tiling, 1.0)
-    nt.links.new(uvn.outputs[0], mapn.inputs["Vector"])
-
-    def tex_node(k, y):
-        lt = ltex.get(k) if k != "default" else None
-        path = _resolve(data_folder, "textures", "landscape", lt["icon"]) if lt and lt.get("icon") else None
-        if lt and lt.get("icon") and not path:
-            warnings.append(f"Land texture not found: textures\\landscape\\{lt['icon']}")
-        if not path:                 # немає текстури: нейтральний земляний колір замість рожевого
-            n = nt.nodes.new("ShaderNodeRGB")
-            n.location = (-950, y)
-            n.label = (lt or {}).get("edid", "default") + " (missing)"
-            n.outputs[0].default_value = (0.18, 0.15, 0.1, 1.0)
-            return n
-        n = nt.nodes.new("ShaderNodeTexImage")
-        n.location = (-950, y)
-        n.label = (lt or {}).get("edid", "default")
-        n.image = game_alpha(bpy.data.images.load(path, check_existing=True))
-        nt.links.new(mapn.outputs[0], n.inputs[0])
-        return n
-
-    col_out, y = None, 400
-    entries = [("b", k) for k in base_w] + sorted((("l", k) for k in layer_w), key=lambda e: layer_order[e[1]])
-    for kind, k in entries:
-        t = tex_node(k, y)
-        an = nt.nodes.new("ShaderNodeAttribute")
-        an.attribute_name = names[(kind, k)]
-        an.location = (-950, y - 150)
-        tcol = t.outputs[0]
-        if col_out is None:
-            col_out = tcol
-        else:
-            mix = nt.nodes.new("ShaderNodeMix")
-            mix.data_type, mix.blend_type = "RGBA", "MIX"
-            mix.location = (-600, y)
-            nt.links.new(an.outputs["Fac"], mix.inputs[0])
-            nt.links.new(col_out, mix.inputs[6])
-            nt.links.new(tcol, mix.inputs[7])
-            col_out = mix.outputs[2]
-        y -= 320
-    if land.get("colors") and col_out is not None:
-        vc = nt.nodes.new("ShaderNodeVertexColor")
-        vc.layer_name = "LandColor"
-        vc.location = (-600, y)
-        mul = nt.nodes.new("ShaderNodeMix")
-        mul.data_type, mul.blend_type = "RGBA", "MULTIPLY"
-        mul.inputs[0].default_value = 1.0
-        mul.location = (-300, y)
-        nt.links.new(col_out, mul.inputs[6])
-        nt.links.new(vc.outputs["Color"], mul.inputs[7])
-        col_out = mul.outputs[2]
-    if col_out is not None:
-        nt.links.new(col_out, bsdf.inputs["Base Color"])
+    spec = bsdf.inputs.get("Specular IOR Level") or bsdf.inputs.get("Specular")
+    if spec is not None:
+        spec.default_value = 0.0
+    ng = _land_group(name, entries, slots, land, ltex, data_folder, tiling, warnings)
+    gn = mat.node_tree.nodes.new("ShaderNodeGroup")
+    gn.node_tree = ng
+    gn.location = (-350, 0)
+    gn.label = "Terrain"
+    gn.inputs["Tiling"].default_value = tiling
+    mat.node_tree.links.new(gn.outputs["Color"], bsdf.inputs["Base Color"])
+    mat.node_tree.links.new(gn.outputs["Normal"], bsdf.inputs["Normal"])
     me.materials.append(mat)
     obj = bpy.data.objects.new(name, me)
     obj["oblivion_land"] = list(grid)
     return obj
 
 
-def _water_plane(name, x0, y0, size, z):
+# Вода: типи WATR (вбудовані waters.json для офіційних плагінів або таблиця гри)
+
+_BAKED_WATERS = None
+
+
+def _baked_waters():
+    global _BAKED_WATERS
+    if _BAKED_WATERS is None:
+        import json
+        p = os.path.join(os.path.dirname(__file__), "waters.json")
+        try:
+            with open(p, encoding="utf-8") as f:
+                _BAKED_WATERS = json.load(f)
+        except (OSError, ValueError):
+            _BAKED_WATERS = {}
+    return _BAKED_WATERS
+
+
+def water_type(db, cell_key=None, world_key=None):
+    """Запис WATR для комірки (XCWT) чи світу (NAM2): спершу таблиця гри, потім
+    вбудовані дані; інакше 'DefaultWater'. None — даних про воду немає."""
+    baked = _baked_waters()
+    waters = dict(baked.get("waters") or {})
+    waters.update(db.get("waters") or {})
+    if not waters:
+        return None
+    key = None
+    if cell_key:
+        key = ((db.get("cells") or {}).get(cell_key) or {}).get("water_type") \
+            or ((baked.get("cells") or {}).get(cell_key) or {}).get("water_type")
+    if not key and world_key:
+        key = ((db.get("worlds") or {}).get(world_key) or {}).get("water_type") \
+            or ((baked.get("worlds") or {}).get(world_key) or {}).get("water_type")
+    if key and key in waters:
+        return waters[key]
+    return next((w for w in waters.values() if w.get("edid", "").lower() == "defaultwater"), None)
+
+
+def _lin(c):
+    return tuple(_srgb(v) for v in c[:3]) + (1.0,)
+
+
+WATER_MAT = "Oblivion Water"
+LAVA_MAT = "Oblivion Lava"
+
+
+def _is_lava(w):
+    return w is not None and "lava" in ((w.get("edid") or "") + " " + (w.get("texture") or "")).lower()
+
+
+def _scroll_mapping(N, L, w, x=-900, y=0, scale=1 / 1024.0):
+    """Координати Object з прокруткою Scroll X/Y запису WATR (одиниць за секунду)."""
+    tc = N.new("ShaderNodeTexCoord"); tc.location = (x - 200, y)
+    mp = N.new("ShaderNodeMapping"); mp.location = (x, y)
+    mp.inputs["Scale"].default_value = (scale, scale, scale)
+    L.new(tc.outputs["Object"], mp.inputs["Vector"])
+    for i, sp in enumerate((float((w or {}).get("scroll_x") or 0.0), float((w or {}).get("scroll_y") or 0.0))):
+        if not sp:
+            continue
+        fc = mp.inputs["Location"].driver_add("default_value", i)
+        d = fc.driver
+        d.type = "SCRIPTED"
+        v = d.variables.new(); v.name = "fps"
+        v.targets[0].id_type = "SCENE"; v.targets[0].id = bpy.context.scene
+        v.targets[0].data_path = "render.fps"
+        d.expression = f"frame / fps * {sp:.6g}"
+    return mp.outputs["Vector"]
+
+
+def _lava_material(w, data_folder):
+    """Лава: лише емісія — текстура лави (або колір запису) з прокруткою.
+    Один матеріал на всю лаву, щоб його було легко правити."""
+    mat = bpy.data.materials.get(LAVA_MAT)
+    if mat is not None:
+        return mat
+    from .materials import find_texture
+    mat = bpy.data.materials.new(LAVA_MAT)
+    mat.use_nodes = True
+    N, L = mat.node_tree.nodes, mat.node_tree.links
+    N.remove(N.get("Principled BSDF"))
+    out = N.get("Material Output"); out.location = (300, 0)
+    em = N.new("ShaderNodeEmission"); em.location = (100, 0)
+    em.inputs["Strength"].default_value = 1.0
+    tex = find_texture("textures\\" + w["texture"], "", data_folder) if w.get("texture") else None
+    if tex:
+        img = N.new("ShaderNodeTexImage"); img.location = (-250, 0)
+        img.image = game_alpha(bpy.data.images.load(tex, check_existing=True))
+        L.new(_scroll_mapping(N, L, w, -500, 0), img.inputs["Vector"])
+        L.new(img.outputs["Color"], em.inputs["Color"])
+    else:
+        em.inputs["Color"].default_value = _lin(w.get("shallow") or (255, 90, 20))
+    L.new(em.outputs[0], out.inputs["Surface"])
+    mat["oblivion_water"] = "lava"
+    return mat
+
+
+def _water_material(w, data_folder):
+    """Вода: простий Principled — колір Shallow -> Deep за кутом, хвилі шумом
+    з прокруткою; без прозорості й без зміни IOR. Один матеріал на всю воду."""
+    if _is_lava(w):
+        return _lava_material(w, data_folder)
+    mat = bpy.data.materials.get(WATER_MAT)
+    if mat is not None:
+        return mat
+    w = w or {}
+    mat = bpy.data.materials.new(WATER_MAT)
+    mat.use_nodes = True
+    N, L = mat.node_tree.nodes, mat.node_tree.links
+    b = N.get("Principled BSDF")
+    b.inputs["Roughness"].default_value = 0.05
+    lw = N.new("ShaderNodeLayerWeight"); lw.location = (-500, 300)
+    lw.inputs["Blend"].default_value = 0.5
+    mx = N.new("ShaderNodeMix"); mx.data_type = "RGBA"; mx.location = (-250, 300)
+    L.new(lw.outputs["Facing"], mx.inputs["Factor"])
+    mx.inputs[6].default_value = _lin(w.get("shallow") or (30, 60, 70))
+    mx.inputs[7].default_value = _lin(w.get("deep") or (5, 20, 30))
+    L.new(mx.outputs[2], b.inputs["Base Color"])
+    noise = N.new("ShaderNodeTexNoise"); noise.location = (-500, -250)
+    noise.inputs["Scale"].default_value = 6.0 * max(0.25, float(w.get("wave_frequency") or 1.0))
+    noise.inputs["Detail"].default_value = 6.0
+    L.new(_scroll_mapping(N, L, w, -750, -250), noise.inputs["Vector"])
+    bump = N.new("ShaderNodeBump"); bump.location = (-250, -250)
+    bump.inputs["Strength"].default_value = min(1.0, 0.1 + 0.3 * float(w.get("wave_amplitude") or 0.5))
+    L.new(noise.outputs["Fac"], bump.inputs["Height"])
+    L.new(bump.outputs["Normal"], b.inputs["Normal"])
+    mat["oblivion_water"] = "water"
+    return mat
+
+
+def _water_plane(name, x0, y0, size, z, w=None, data_folder=""):
     me = bpy.data.meshes.new(name)
     me.from_pydata([(x0, y0, z), (x0 + size, y0, z), (x0 + size, y0 + size, z), (x0, y0 + size, z)], [],
                    [(0, 1, 2, 3)])
-    mat = bpy.data.materials.get("Oblivion Water") or bpy.data.materials.new("Oblivion Water")
-    if not mat.use_nodes:
-        mat.use_nodes = True
-        b = mat.node_tree.nodes.get("Principled BSDF")
-        b.inputs["Base Color"].default_value = (0.05, 0.12, 0.15, 1)
-        b.inputs["Roughness"].default_value = 0.05
-        b.inputs["Alpha"].default_value = 0.6
-        from .materials import _set_render_mode
-        _set_render_mode(mat, "BLEND")
+    mat = _water_material(w, data_folder)
     me.materials.append(mat)
     obj = bpy.data.objects.new(name, me)
     obj["oblivion_water"] = True
@@ -531,9 +750,14 @@ def build_location(db, cell_key, data_folder, radius=0, rot_order="ZYX_NEG", obj
     # рельєф і вода
     if world:
         wdata = db.get("worlds", {}).get(world) or {}
+        if land and not any("parent" in w for w in db.get("worlds", {}).values()):
+            warnings.append("Game table is from an older addon version: press Rebuild Table, "
+                            "otherwise city worlds (BravilWorld…) use their own unfinished terrain")
         for ck in keys:
             cc = cells[ck]
             _r, ld = _read_cell(db, ck, cache)
+            if land:
+                ld = _land_or_parent(db, world, cc["grid"], ld, cache)
             if land and ld:
                 lo = build_land(f"Land {cc['grid'][0]},{cc['grid'][1]}", ld, cc["grid"], origin,
                                 db.get("ltex", {}), data_folder, tiling, warnings)
@@ -544,10 +768,11 @@ def build_location(db, cell_key, data_folder, radius=0, rot_order="ZYX_NEG", obj
                 if wz is not None and abs(wz) < 1e6:
                     link(_water_plane(f"Water {cc['grid'][0]},{cc['grid'][1]}",
                                       cc["grid"][0] * CELL - origin.x, cc["grid"][1] * CELL - origin.y, CELL,
-                                      wz - origin.z))
+                                      wz - origin.z, water_type(db, ck, world), data_folder))
     else:
         if water and c.get("has_water") and c.get("water") is not None and abs(c["water"]) < 1e6:
-            link(_water_plane("Water", -8 * CELL, -8 * CELL, 16 * CELL, c["water"]))
+            link(_water_plane("Water", -8 * CELL, -8 * CELL, 16 * CELL, c["water"],
+                              water_type(db, cell_key, None), data_folder))
         li = c.get("light")
         if li and lights:
             w = bpy.data.worlds.new(f"OBL {title}")

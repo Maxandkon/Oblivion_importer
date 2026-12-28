@@ -287,6 +287,21 @@ class _FCurveSink:
         return self.action.fcurves.new(data_path, index=index, action_group=group)
 
 
+def _all_fcurves(action):
+    """F-криві дії в будь-якій версії Blender (зі слотами чи без)."""
+    out = []
+    for layer in getattr(action, "layers", []) or []:
+        for strip in layer.strips:
+            for bag in getattr(strip, "channelbags", []) or []:
+                out += list(bag.fcurves)
+    if not out and hasattr(action, "fcurves"):
+        try:
+            out = list(action.fcurves)
+        except Exception:
+            pass
+    return out
+
+
 def _write_curve(sink, data_path, index, group, frames, values):
     fc = sink.new(data_path, index, group)
     fc.keyframe_points.add(len(frames))
@@ -343,12 +358,27 @@ def import_sequence(seq, arm_obj, warnings, in_place=False, frame_offset=1.0):
     accum = decode(getattr(seq, "target_name", b"")) or "Bip01"
 
     bones, missing = [], []
+    arrow_bone, morphs, morph_n = None, [], {}
+    from . import weapondyn
     for cb in seq.controlled_blocks:
         node = decode(cb.get_node_name()) if hasattr(cb, "get_node_name") else decode(cb.node_name)
         ctype = decode(cb.get_controller_type()) if hasattr(cb, "get_controller_type") else ""
+        if ctype == "NiGeomMorpherController":
+            # ваги морфів зброї (натяг лука): у KF без назв — за порядком блоків
+            i = morph_n.get(node, 0)
+            morph_n[node] = i + 1
+            morphs.append((node, i, cb.interpolator))
+            continue
         if ctype and ctype != "NiTransformController":
             continue
+        if node == "ArrowBone" and node not in arm_obj.data.bones:
+            arrow_bone = channels_for_interpolator(cb.interpolator)   # вузол лука, не скелета
+            continue
         if node not in arm_obj.data.bones:
+            if node.startswith("ArrowHelper"):            # допоміжні вузли лука
+                continue
+            if node.startswith("Bip01 Tail") and "Bip01 TailRoot" not in arm_obj.data.bones:
+                continue      # спільні анімації мають хвіст для звіролюдей; людям він не потрібен
             missing.append(node)
             continue
         bones.append((node, channels_for_interpolator(cb.interpolator)))
@@ -394,6 +424,46 @@ def import_sequence(seq, arm_obj, warnings, in_place=False, frame_offset=1.0):
         if any(abs(s.x - 1) > 1e-4 for s in scales):
             for i in range(3):
                 _write_curve(sink, base + ".scale", i, bone_name, frames, [s[i] for s in scales])
+
+    # Лук: ArrowBone і ваги морфів — у властивості скелета (див. weapondyn)
+    if arrow_bone is not None and arm_obj.get(weapondyn.ARROW_REST) is not None:
+        r = list(arm_obj[weapondyn.ARROW_REST])
+        L_rest = Matrix.Translation(r[0:3]) @ Quaternion(r[3:7]).to_matrix().to_4x4()
+        locs, rots, prev_q = [], [], None
+        for t in times:
+            loc, q, _s = arrow_bone.local(t, L_rest).decompose()
+            if prev_q is not None and prev_q.dot(q) < 0:
+                q.negate()
+            prev_q = q
+            locs.append(loc)
+            rots.append(q)
+        for i in range(3):
+            _write_curve(sink, f'["{weapondyn.ARROW_LOC}"]', i, "Bow", frames, [l[i] for l in locs])
+        for i in range(4):
+            _write_curve(sink, f'["{weapondyn.ARROW_ROT}"]', i, "Bow", frames, [q[i] for q in rots])
+    for node, i, ip in morphs:
+        prop = weapondyn.morph_prop(node, i)
+        if prop not in arm_obj:
+            continue
+        data = getattr(ip, "data", None) if ip is not None else None
+        keys = list(getattr(getattr(data, "data", None), "keys", None) or []) if data is not None else []
+        if keys:
+            _write_curve(sink, f'["{prop}"]', 0, "Bow",
+                         [frame_offset + (float(k.time) - start) * fps for k in keys],
+                         [float(k.value) for k in keys])
+    # стріла в руці: між Attach і Release
+    tk0 = getattr(seq, "text_keys", None)
+    if tk0 is not None and weapondyn.NOCK_PROP in arm_obj:
+        marks = {decode(k.value).strip().lower(): float(k.time) for k in tk0.text_keys}
+        if "attach" in marks and "release" in marks and arrow_bone is not None:
+            f = lambda t: frame_offset + (t - start) * fps
+            fc = sink.new(f'["{weapondyn.NOCK_PROP}"]', 0, "Bow")
+            pts = [(frames[0], 0.0), (f(marks["attach"]), 1.0), (f(marks["release"]), 0.0)]
+            fc.keyframe_points.add(len(pts))
+            for kp, (fr, v) in zip(fc.keyframe_points, pts):
+                kp.co = (fr, v)
+                kp.interpolation = "CONSTANT"
+            fc.update()
 
     # Текстові ключі -> маркери пози ("start", "Enum: Left", "end", звуки/удари)
     tk = getattr(seq, "text_keys", None)
